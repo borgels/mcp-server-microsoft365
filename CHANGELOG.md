@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.2
 
+- CI and publish workflows check out the code with `persist-credentials: false`,
+  so the GitHub token is not left in the checkout. No change to the server itself.
 - Tests: a membership that first appears on a later page of the group's member
   list keeps a 404 on removal an error, and the group changes write to the
   object id the group lookup returned, not to the reference they were given.
