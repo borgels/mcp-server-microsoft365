@@ -6,6 +6,7 @@ import { resolveSkuId } from '../src/graph/licenses.js';
 import { assertSafePathParam } from '../src/graph/path.js';
 import { protectionPolicyFromEnv, type ProtectionPolicy } from '../src/graph/protection.js';
 import { assertAuthorized, constantTimeEquals } from '../src/transports/http-helpers.js';
+import { withGraphBatch } from './graph-batch.js';
 
 const BASE = 'https://graph.example.test/v1.0';
 const ENABLED: ProtectionPolicy = { allowPasswordReset: true, allowTap: true, protectedUsers: [], protectedGroups: [] };
@@ -28,6 +29,11 @@ function setup(directory: Directory, policy: Partial<ProtectionPolicy> = ENABLED
     fetchImpl: async (input, init) => {
       const req = new Request(input, init);
       requests.push(req);
+      return withGraphBatch(answer)(req);
+    },
+  });
+  async function answer(req: Request): Promise<Response> {
+    {
       const url = new URL(req.url);
       const path = url.pathname;
       if (req.method === 'GET' && path.endsWith('/transitiveMemberOf')) {
@@ -63,8 +69,8 @@ function setup(directory: Directory, policy: Partial<ProtectionPolicy> = ENABLED
         return Response.json(directory.user ?? { id: 'u-1', userPrincipalName: 'someone@example.com', mail: 'someone@example.com' });
       }
       return new Response(null, { status: 204 });
-    },
-  });
+    }
+  }
   const writes = () => requests.filter(r => r.method !== 'GET');
   return { gateway, requests, writes };
 }
@@ -198,9 +204,9 @@ describe('every change to an existing user is guarded', () => {
   it('covers every write tool but create_user', () => {
     // The directory tools: the personal tools change only the signed-in person's own mail, calendar and files.
     const writes = microsoft365ToolCatalog.filter(t => t.access === 'application' && t.riskLevel !== 'read').map(t => t.name);
-    const covered = new Set(USER_CHANGES.map(([name]) => name));
+    const covered = new Set([...USER_CHANGES, ...BATCH_USER_CHANGES].map(([name]) => name));
     // activate_pim_role changes no user: the delegated caller activates its own eligible role (and no host offers it).
-    expect(writes.filter(name => !covered.has(name)).sort()).toEqual(['activate_pim_role', 'create_user']);
+    expect(writes.filter(name => !covered.has(name)).sort()).toEqual(['activate_pim_role', 'create_user', 'create_users']);
   });
 
   it.each(USER_CHANGES)('%s refuses a user with a directory role and sends nothing', async (tool, input) => {
@@ -251,6 +257,113 @@ describe('every change to an existing user is guarded', () => {
     expect(result.isError).toBeFalsy();
     // The guard did not stop it: the change itself was sent (the stand-in answers writes with 204).
     expect(writes().length).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * The batch tools that change existing users or group memberships: each row passes the same guard as its single tool,
+ * just before its chunk is sent. A refused row is `failed` and nothing is written for it.
+ */
+const BATCH_USER_CHANGES: ReadonlyArray<[string, GatewayJsonObject]> = [
+  ['update_users', { items: [{ user: 'u-1', department: 'Sales' }] }],
+  ['update_users', { items: [{ user: 'u-1', accountEnabled: false }] }],
+  ['assign_licenses', { items: [{ user: 'u-1', license: 'E3', usageLocation: 'DK' }] }],
+  ['add_group_members', { items: [{ groupId: 'g-1', userId: 'u-1' }] }],
+  ['remove_group_members', { items: [{ groupId: 'g-1', userId: 'u-1' }] }],
+];
+
+type BatchAnswer = { total: number; ok: number; failed: number; unknown: number; items: Array<{ status: string; reason?: string; httpStatus?: number }> };
+
+describe('every row of a batch that changes an existing user is guarded', () => {
+  it.each(BATCH_USER_CHANGES)('%s refuses a user with a directory role and sends nothing', async (tool, input) => {
+    const { gateway, writes } = setup({ memberOf: [{ '@odata.type': '#microsoft.graph.directoryRole', id: 'r-1', displayName: 'Global Administrator' }] });
+    const result = await gateway.callTool(tool, input);
+    expect(result.isError).toBe(true);
+    const answer = result.structuredContent as BatchAnswer;
+    expect(answer).toMatchObject({ total: 1, ok: 0, failed: 1, unknown: 0 });
+    expect(answer.items[0]!.reason).toMatch(/^Refused: the target is protected/);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each(BATCH_USER_CHANGES)('%s refuses a user with a scoped role assignment and sends nothing', async (tool, input) => {
+    const { gateway, writes } = setup({ roleAssignments: [{ id: 'ra-1', roleDefinitionId: 'x', directoryScopeId: '/' }] });
+    const result = await gateway.callTool(tool, input);
+    expect((result.structuredContent as BatchAnswer).items[0]!.status).toBe('failed');
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each(BATCH_USER_CHANGES)('%s fails closed when the role lookup is refused, and sends nothing', async (tool, input) => {
+    const { gateway, writes } = setup({ roleAssignmentsStatus: 403 });
+    const result = await gateway.callTool(tool, input);
+    expect((result.structuredContent as BatchAnswer).items[0]).toMatchObject({ status: 'failed', httpStatus: 403 });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('refuses a role-assignable group for add_group_members and remove_group_members', async () => {
+    for (const tool of ['add_group_members', 'remove_group_members']) {
+      const { gateway, writes } = setup({ group: { id: 'g-1', displayName: 'Tier0', isAssignableToRole: true } });
+      const result = await gateway.callTool(tool, { items: [{ groupId: 'g-1', userId: 'u-1' }] });
+      expect((result.structuredContent as BatchAnswer).items[0]!.status, tool).toBe('failed');
+      expect(writes(), tool).toHaveLength(0);
+    }
+  });
+
+  it('refuses only the privileged rows and sends the rest', async () => {
+    const requests: Request[] = [];
+    const sub: Request[] = [];
+    const gateway = createMicrosoft365Gateway({
+      accessToken: 'graph-token',
+      baseUrl: BASE,
+      protection: ENABLED,
+      fetchImpl: async (i, init) => {
+        const req = new Request(i, init);
+        requests.push(req);
+        return withGraphBatch(r => {
+          const path = new URL(r.url).pathname;
+          if (r.method === 'GET' && path.endsWith('/transitiveMemberOf')) {
+            return Response.json({ value: path.includes('/admin-1/') ? [{ '@odata.type': '#microsoft.graph.directoryRole', id: 'r-1' }] : [] });
+          }
+          if (r.method === 'GET' && path.endsWith('/roleAssignments')) return Response.json({ value: [] });
+          if (r.method === 'GET') return Response.json({ id: decodeURIComponent(path.split('/').pop()!), userPrincipalName: 'x@example.com' });
+          return new Response(null, { status: 204 });
+        }, sub)(req);
+      },
+    });
+    const result = await gateway.callTool('update_users', {
+      items: [{ user: 'u-1', department: 'Sales' }, { user: 'admin-1', department: 'Sales' }, { user: 'u-2', department: 'Sales' }],
+    });
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as BatchAnswer).items.map(item => item.status)).toEqual(['ok', 'failed', 'ok']);
+    expect(sub.map(r => `${r.method} ${new URL(r.url).pathname}`)).toEqual(['PATCH /v1.0/users/u-1', 'PATCH /v1.0/users/u-2']);
+  });
+
+  it.each(BATCH_USER_CHANGES)('%s, in host mode, refuses the row with a fixed text when the lookup does not get through', async (tool, input) => {
+    const requests: Request[] = [];
+    const gateway = createMicrosoft365Gateway({
+      accessToken: 'graph-access-0123456789abcdef',
+      policy: { enableWrites: true },
+      fetchImpl: async (i, init) => {
+        const req = new Request(i, init);
+        requests.push(req);
+        if (req.method === 'GET' && new URL(req.url).pathname.endsWith('/transitiveMemberOf')) throw new TypeError('fetch failed');
+        if (req.method === 'GET' && new URL(req.url).pathname.startsWith('/v1.0/groups/')) return Response.json({ id: 'g-1', isAssignableToRole: false });
+        if (req.method === 'GET') return Response.json({ id: 'u-1', userPrincipalName: 'someone@example.com' });
+        return new Response(null, { status: 204 });
+      },
+    });
+    const result = await gateway.callTool(tool, input);
+    expect(result.isError).toBe(true);
+    expect((result.structuredContent as BatchAnswer).items[0]!.reason).toMatch(/^Refused: the target is protected/);
+    expect(JSON.stringify(result)).not.toContain('someone@example.com');
+    expect(requests.filter(r => r.method !== 'GET')).toHaveLength(0);
+  });
+
+  it.each(BATCH_USER_CHANGES)('%s goes through for an ordinary user', async (tool, input) => {
+    const { gateway, writes } = setup({});
+    const result = await gateway.callTool(tool, input);
+    expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+    expect((result.structuredContent as BatchAnswer).items[0]!.status).toBe('ok');
+    expect(writes().some(r => new URL(r.url).pathname === '/v1.0/$batch')).toBe(true);
   });
 });
 

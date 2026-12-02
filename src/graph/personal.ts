@@ -365,22 +365,63 @@ function ownAddresses(me: { mail?: unknown; userPrincipalName?: unknown; proxyAd
  * Graph says does not exist (404) is taken as one the destination cannot be.
  */
 export async function moveMessage(client: GraphClient, messageId: string, destination: string) {
+  const move = await prepareMove(client, messageId, destination);
+  return (await client.post(move.path, move.body)).data;
+}
+
+type Profile = { mail?: unknown; userPrincipalName?: unknown; proxyAddresses?: unknown } | null | undefined;
+
+/**
+ * The lookups that every move in one call shares: the person's own addresses, the well-known folders and each
+ * destination's folder id. Read once per call (move_messages) and never kept beyond it.
+ */
+export interface MoveLookups {
+  shared?: Promise<[Profile, unknown, unknown, unknown]>;
+  readonly folders: Map<string, Promise<unknown>>;
+}
+
+export function newMoveLookups(): MoveLookups {
+  return { folders: new Map() };
+}
+
+/**
+ * Every check of moveMessage, and the request that moves the message, without sending it: the path and body of the
+ * POST. Throws RefusedError, or the failed lookup's error, when the message must not be moved.
+ */
+export async function prepareMove(
+  client: GraphClient,
+  messageId: string,
+  destination: string,
+  lookups: MoveLookups = newMoveLookups(),
+): Promise<{ path: string; body: { destinationId: string } }> {
   if (RECOVERABLE.test(destination.trim())) throw new RefusedError('recoverable_items');
   const messagePath = `/me/messages/${id(messageId, 'messageId')}`;
-  const folderId = async (folder: string) =>
-    (await client.get<{ id?: unknown }>(`/me/mailFolders/${id(folder, 'folder')}`, { $select: 'id' })).data?.id;
-  const [message, me, target, deletedItems, sentItems, recoverable] = await Promise.all([
-    client
-      .get<{ parentFolderId?: unknown; isDraft?: unknown; from?: unknown; sender?: unknown }>(messagePath, { $select: 'id,parentFolderId,isDraft,from,sender' })
-      .then(r => r.data),
-    client.get<{ mail?: unknown; userPrincipalName?: unknown; proxyAddresses?: unknown }>('/me', { $select: 'mail,userPrincipalName,proxyAddresses' }).then(r => r.data),
-    folderId(destination),
+  const folderId = (folder: string): Promise<unknown> => {
+    let found = lookups.folders.get(folder);
+    if (!found) {
+      found = client.get<{ id?: unknown }>(`/me/mailFolders/${id(folder, 'folder')}`, { $select: 'id' }).then(r => r.data?.id);
+      lookups.folders.set(folder, found);
+      // Awaited by the rows that need it; a failure is theirs, never an unhandled rejection.
+      found.catch(() => undefined);
+    }
+    return found;
+  };
+  lookups.shared ??= Promise.all([
+    client.get<NonNullable<Profile>>('/me', { $select: 'mail,userPrincipalName,proxyAddresses' }).then(r => r.data),
     folderId('deleteditems'),
     folderId('sentitems'),
     folderId('recoverableitemsdeletions').catch((error: unknown) => {
       if (error instanceof GraphHttpError && error.status === 404) return null;
       throw error;
     }),
+  ]);
+  lookups.shared.catch(() => undefined);
+  const [message, [me, deletedItems, sentItems, recoverable], target] = await Promise.all([
+    client
+      .get<{ parentFolderId?: unknown; isDraft?: unknown; from?: unknown; sender?: unknown }>(messagePath, { $select: 'id,parentFolderId,isDraft,from,sender' })
+      .then(r => r.data),
+    lookups.shared,
+    folderId(destination),
   ]);
   if (typeof target !== 'string' || typeof deletedItems !== 'string' || typeof sentItems !== 'string') throw new RefusedError('invalid_value');
   if (recoverable !== null && typeof recoverable !== 'string') throw new RefusedError('invalid_value');
@@ -394,7 +435,7 @@ export async function moveMessage(client: GraphClient, messageId: string, destin
     const sentByPerson = !message.isDraft && senders.some(address => own.has(address));
     if (sentByPerson || message.parentFolderId === sentItems) throw new RefusedError('sent_message_to_deleted_items');
   }
-  return (await client.post(`${messagePath}/move`, { destinationId: target })).data;
+  return { path: `${messagePath}/move`, body: { destinationId: target } };
 }
 
 /** Marks a message read or unread, flags it, or sets its categories. */
@@ -403,10 +444,15 @@ export async function markMessage(
   messageId: string,
   input: { isRead?: boolean; flag?: string; categories?: string[] },
 ) {
+  return (await client.patch(`/me/messages/${id(messageId, 'messageId')}`, markFields(input))).data;
+}
+
+/** The fields markMessage sends. Throws RefusedError for a value it does not take, or when nothing would change. */
+export function markFields(input: { isRead?: boolean; flag?: string; categories?: string[] }) {
   const flag = oneOf(input.flag, ['notFlagged', 'flagged', 'complete'] as const);
   const fields = defined({ isRead: input.isRead, flag: flag ? { flagStatus: flag } : undefined, categories: input.categories });
   if (Object.keys(fields).length === 0) throw new RefusedError('no_change');
-  return (await client.patch(`/me/messages/${id(messageId, 'messageId')}`, fields)).data;
+  return fields;
 }
 
 /** Sends a draft. A sent message cannot be called back. */
@@ -577,9 +623,15 @@ function eventFields(input: EventInput) {
 
 /** A new event in the person's calendar. With attendees, Microsoft 365 sends them an invitation at once. */
 export async function createEvent(client: GraphClient, input: EventInput & { calendarId?: string }) {
+  const request = eventRequest(input);
+  return (await client.post(request.path, request.body)).data;
+}
+
+/** The request createEvent sends: its path and body. Throws RefusedError for a value it does not take. */
+export function eventRequest(input: EventInput & { calendarId?: string }): { path: string; body: Record<string, unknown> } {
   if (!input.subject || !input.start || !input.end) throw new RefusedError('invalid_value');
   const path = input.calendarId ? `/me/calendars/${id(input.calendarId, 'calendarId')}/events` : '/me/events';
-  return (await client.post(path, eventFields(input))).data;
+  return { path, body: eventFields(input) };
 }
 
 /** Changes an event. With attendees, Microsoft 365 sends them the change at once. */

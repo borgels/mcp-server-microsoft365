@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+- Changes in batch (#61): `create_users`, `update_users`, `assign_licenses`,
+  `add_group_members`, `remove_group_members` (directory) and `move_messages`,
+  `mark_messages`, `create_events` (the person's own mail and calendar). Each
+  does what one single tool does, for 1 to 200 rows per call (`items`), with
+  the same checks per row: the form of every row before anything is sent
+  (one bad row and nothing is sent), then the single tool's own checks just
+  before the row is written (the privileged-target guard, an existing login
+  name, the licence and its free seats counted across the call, the checks of
+  a move). The writes go through Microsoft Graph JSON batching (`POST /$batch`,
+  20 per request, 4 against one mailbox), and the answer has one outcome per
+  row: `ok`, `failed` with our own reason, or `unknown`. A batch in which every
+  row certainly failed is an error. After a 401, 403 or 429 no more chunks are
+  sent.
+- Gateway: `batch: { itemsField, maxItems, itemLogFields }` on the batch tools
+  in `microsoft365GatewayTools` and `microsoft365ToolCatalog` (with
+  `MAX_BATCH_ITEMS` and the `GatewayBatch*` types), so a host can log every row
+  before the call. Host mode checks each row against the row schema and the
+  number of rows, and a withheld batch answer says its rows may have been
+  carried out (`BATCH_RESULT_WITHHELD`).
+- `src/batch.ts` and its tests from the server template.
+
 ## 0.7.2
 
 - CI and publish workflows check out the code with `persist-credentials: false`,

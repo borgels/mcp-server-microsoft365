@@ -1,7 +1,9 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
+import { GraphClient } from '../src/graph/client.js';
 import { createServer, writesEnabledFromEnv } from '../src/server.js';
+import { withGraphBatch } from './graph-batch.js';
 
 async function listToolNames(
   enableWrites: boolean,
@@ -72,5 +74,44 @@ describe('createServer write gating', () => {
     expect(writesEnabledFromEnv({})).toBe(false);
     expect(writesEnabledFromEnv({ MS_ENABLE_WRITES: '1' })).toBe(false);
     expect(writesEnabledFromEnv({ MS_ENABLE_WRITES: 'true' })).toBe(true);
+  });
+});
+
+describe('the batch tools over MCP', () => {
+  it('are registered with writes on, and answer per row with the summary first', async () => {
+    expect(await listToolNames(true)).toEqual(
+      expect.arrayContaining(['create_users', 'update_users', 'assign_licenses', 'add_group_members', 'remove_group_members']),
+    );
+    const graph = new GraphClient({
+      accessToken: 'test-token',
+      baseUrl: 'https://graph.example.test/v1.0',
+      fetchImpl: async (input, init) =>
+        withGraphBatch(req => {
+          const path = new URL(req.url).pathname;
+          if (req.method === 'GET' && (path.endsWith('/transitiveMemberOf') || path.endsWith('/roleAssignments'))) return Response.json({ value: [] });
+          if (req.method === 'GET') return Response.json({ id: path.split('/').pop() });
+          return path.endsWith('/u-2') ? Response.json({ error: { code: 'Request_BadRequest' } }, { status: 400 }) : new Response(null, { status: 204 });
+        })(new Request(input, init)),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const server = createServer({ enableWrites: true, client: graph, protection: { allowPasswordReset: false, allowTap: false, protectedUsers: [], protectedGroups: [] } });
+    await server.connect(serverTransport);
+    const client = new Client({ name: 'test', version: '0.0.0' });
+    await client.connect(clientTransport);
+    const result = (await client.callTool({
+      name: 'update_users',
+      arguments: { items: [{ user: 'u-1', department: 'Salg' }, { user: 'u-2', department: 'Salg' }] },
+    })) as { isError?: boolean; content: Array<{ text: string }>; structuredContent?: { ok: number; failed: number } };
+    const refused = (await client.callTool({ name: 'update_users', arguments: { items: [{ user: 'u-1' }] } })) as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    await client.close();
+    await server.close();
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]!.text).toContain('1 of 2 rows were carried out.');
+    expect(result.structuredContent).toMatchObject({ ok: 1, failed: 1 });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]!.text).toContain('items[0]: no field to change');
   });
 });

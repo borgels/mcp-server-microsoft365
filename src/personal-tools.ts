@@ -9,7 +9,9 @@
  * automatic reply, permanent deletion of mail and deletion of sent mail, deletion of files and versions, sharing and
  * permissions, and anything that changes members of sites, teams or groups.
  */
+import { MAX_BATCH_ITEMS } from './batch.js';
 import type { GatewayJsonObject, GatewayToolDefinition, GatewayUpstreamOperation } from './gateway.js';
+import { batchInputSchema } from './graph/batches.js';
 
 /** A delegated Microsoft Graph permission a personal tool needs. */
 export type DelegatedPermission =
@@ -112,7 +114,7 @@ const DELETE = (path: string): GatewayUpstreamOperation => ({ method: 'DELETE', 
  */
 export const READ_BY_POST: readonly string[] = Object.freeze(['get_schedule', 'find_meeting_times', 'search_files']);
 
-export const personalTools: readonly PersonalTool[] = [
+const singlePersonalTools: readonly PersonalTool[] = [
   // ---------------------------------------------------------------------------------------------------- profile
   {
     name: 'get_my_profile',
@@ -629,5 +631,69 @@ export const personalTools: readonly PersonalTool[] = [
     permissions: ['Files.ReadWrite.All'],
   },
 ];
+
+/** A single tool's input schema, as the row of its batch tool. */
+function rowOf(name: string): GatewayJsonObject {
+  const tool = singlePersonalTools.find(entry => entry.name === name);
+  if (!tool) throw new Error(`No personal tool ${name}`);
+  return structuredClone(tool.inputSchema);
+}
+
+/** The single tool's requests, then the batch request that carries their writes. */
+function batchUpstream(name: string): GatewayUpstreamOperation[] {
+  const tool = singlePersonalTools.find(entry => entry.name === name);
+  if (!tool) throw new Error(`No personal tool ${name}`);
+  return [...tool.upstream.map(operation => ({ ...operation })), POST('/$batch')];
+}
+
+const BATCH_NOTE =
+  'Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been carried out). Repeat only rows that failed.';
+
+/**
+ * The batch tools on the person's own mail and calendar (src/batch.ts): each does what its single tool does, for up to
+ * 200 rows, with the same checks per row, and sends the writes through Microsoft Graph's JSON batching, four at a time
+ * (Exchange runs at most four requests to one mailbox at once).
+ */
+const personalBatchTools: readonly PersonalTool[] = [
+  {
+    name: 'move_messages',
+    title: 'Move messages',
+    description: `Move up to ${MAX_BATCH_ITEMS} messages to other folders in one call, as move_message (a message the person has sent is not moved to Deleted Items). ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(rowOf('move_message')),
+    upstream: batchUpstream('move_message'),
+    permissions: ['Mail.ReadWrite', 'User.Read'],
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['messageId', 'destination'] },
+  },
+  {
+    name: 'mark_messages',
+    title: 'Mark messages',
+    description: `Mark up to ${MAX_BATCH_ITEMS} messages read or unread, flag them or set their categories in one call, as mark_message. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(rowOf('mark_message')),
+    upstream: batchUpstream('mark_message'),
+    permissions: ['Mail.ReadWrite'],
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['messageId', 'isRead', 'flag'] },
+  },
+  {
+    name: 'create_events',
+    title: 'Create events',
+    description: `Create up to ${MAX_BATCH_ITEMS} events in the person's calendar in one call, as create_event. With attendees, Microsoft 365 sends each invitation at once from the person. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(rowOf('create_event')),
+    upstream: batchUpstream('create_event'),
+    permissions: ['Calendars.ReadWrite'],
+    batch: {
+      itemsField: 'items',
+      maxItems: MAX_BATCH_ITEMS,
+      itemLogFields: ['calendarId', 'start', 'end', 'timeZone', 'allDay', 'showAs', 'isOnlineMeeting'],
+    },
+  },
+];
+
+export const personalTools: readonly PersonalTool[] = [...singlePersonalTools, ...personalBatchTools];
 
 export const PERSONAL_TOOL_NAMES: ReadonlySet<string> = new Set(personalTools.map(tool => tool.name));

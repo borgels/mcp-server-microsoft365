@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { withGraphBatch } from './graph-batch.js';
 import {
   MICROSOFT365_DELEGATED_PERMISSIONS,
   REFUSAL_TEXT,
@@ -87,7 +88,7 @@ function delegated(state: Mailbox = {}, policy: { enableWrites?: boolean; disabl
       const req = new Request(input, init);
       requests.push(req);
       bodies.push(init?.body === undefined || init.body === null ? '' : typeof init.body === 'string' ? init.body : Buffer.from(init.body as Uint8Array).toString('utf8'));
-      return handler(req);
+      return withGraphBatch(handler, requests)(req);
     },
   });
   const graph = () => requests.filter(req => new URL(req.url).origin === 'https://graph.microsoft.com');
@@ -138,6 +139,9 @@ const inputs: Record<string, GatewayJsonObject> = {
   upload_file_version: { itemId: 'i-1', contentBase64: Buffer.from('v2').toString('base64') },
   create_folder: { name: 'Tilbud', driveId: 'd-1' },
   move_file: { itemId: 'i-1', newName: 'Nyt navn.txt' },
+  move_messages: { items: [{ messageId: 'm-1', destination: 'archive' }, { messageId: 'm-2', destination: 'inbox' }] },
+  mark_messages: { items: [{ messageId: 'm-1', isRead: true }, { messageId: 'm-2', flag: 'complete' }] },
+  create_events: { items: [{ subject: 'Møde', start: '2026-12-01T09:00:00', end: '2026-12-01T10:00:00', timeZone: 'Europe/Copenhagen' }] },
 };
 
 const pattern = (path: string) => new RegExp(`^${path.replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\\\{[a-z]+\\\}|\{[a-z]+\}/gi, '[^/]+')}$`);
@@ -163,9 +167,14 @@ describe('the personal tools', () => {
 
   it('take no user, mailbox or calendar owner, and address only the person, their drives, sites or search', () => {
     for (const entry of personalCatalog) {
-      const fields = Object.keys((entry.inputSchema.properties ?? {}) as object);
+      const properties = (entry.inputSchema.properties ?? {}) as Record<string, { items?: { properties?: object } }>;
+      // A batch tool's rows are checked like a single tool's input.
+      const fields = entry.batch ? Object.keys(properties.items?.items?.properties ?? {}) : Object.keys(properties);
+      expect(fields.length > 0 || !entry.batch, entry.name).toBe(true);
       for (const field of fields) expect(/^(user|userId|mailbox|owner|upn|userPrincipalName)$/i.test(field), `${entry.name}.${field}`).toBe(false);
       for (const op of entry.upstream) {
+        // A batch tool's writes go through the JSON batch request; each of them is listed as well.
+        if (entry.batch && op.method === 'POST' && op.path === '/$batch') continue;
         expect(/^\/(me(\/|$)|drives\/|sites(\/|$)|search\/query$)/.test(op.path), `${entry.name}: ${op.path}`).toBe(true);
         expect(op.path.startsWith('/users'), `${entry.name}: ${op.path}`).toBe(false);
       }
