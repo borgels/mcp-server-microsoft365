@@ -20,6 +20,7 @@ import {
   BatchRowWriteError,
   errorStatus,
   MAX_BATCH_ITEMS,
+  notSentAfter,
   rowOutcomeOfError,
   rowWrite,
   runBatch,
@@ -67,7 +68,15 @@ interface SubRequest {
   result: (body: unknown) => unknown;
   /** The row's outcome from its sub-response, when the default (2xx ok, refused 4xx failed, else unknown) is not it. */
   answer?: (status: number, body: unknown) => BatchRowAnswer | Promise<BatchRowAnswer>;
+  /**
+   * Called once when the row's write certainly did not happen (not sent, or refused): what its lookups held for it is
+   * given back (a licence seat). Returns a sentence added to the reason, or undefined.
+   */
+  notCarriedOut?: () => string | undefined;
 }
+
+/** HTTP statuses after which nothing more is sent (as in src/batch.ts): the key, its rights or the rate limit. */
+const STOP_STATUSES: ReadonlySet<number> = new Set([401, 403, 429]);
 
 /** Our text for an error that ended a row. Fixed texts only: never Microsoft Graph's text, never the input. */
 export function describeBatchError(error: unknown): string {
@@ -124,17 +133,40 @@ async function eachLimited<T>(values: readonly T[], limit: number, run: (value: 
 async function sendChunk<I>(
   client: GraphClient,
   rows: readonly I[],
-  prepare: (row: I) => Promise<SubRequest>,
+  prepare: (row: I, stopped: () => number | undefined) => Promise<SubRequest>,
 ): Promise<BatchRowAnswer[]> {
   const answers: BatchRowAnswer[] = new Array(rows.length);
   const pending: Array<{ offset: number; request: SubRequest }> = [];
+  /** A failed answer for a row whose write did not happen, with what its lookups gave back. */
+  const notCarriedOut = (request: SubRequest, answer: BatchRowAnswer): BatchRowAnswer => {
+    if (answer.status !== 'failed') return answer;
+    const note = request.notCarriedOut?.();
+    return note ? { ...answer, reason: `${answer.reason} ${note}` } : answer;
+  };
+  // A 401, 403 or 429 to a row's lookups (or to a write among them) stops the chunk: no more lookups, and no batch.
+  let stoppedBy: number | undefined;
   await eachLimited(rows, LOOKUP_CONCURRENCY, async (row, offset) => {
+    if (stoppedBy !== undefined) {
+      answers[offset] = { status: 'failed', reason: notSentAfter(stoppedBy) };
+      return;
+    }
     try {
-      pending.push({ offset, request: await prepare(row) });
+      pending.push({ offset, request: await prepare(row, () => stoppedBy) });
     } catch (error) {
-      answers[offset] = lookupOutcome(error);
+      const answer = lookupOutcome(error);
+      answers[offset] = answer;
+      if (stoppedBy === undefined && answer.status !== 'ok' && answer.httpStatus !== undefined && STOP_STATUSES.has(answer.httpStatus)) {
+        stoppedBy = answer.httpStatus;
+      }
     }
   });
+  if (stoppedBy !== undefined) {
+    // Rows that passed their lookups before the stop are not sent either.
+    for (const { offset, request } of pending) {
+      answers[offset] = notCarriedOut(request, { status: 'failed', reason: notSentAfter(stoppedBy) });
+    }
+    return answers;
+  }
   if (pending.length === 0) return answers;
   pending.sort((a, b) => a.offset - b.offset);
 
@@ -155,7 +187,7 @@ async function sendChunk<I>(
   } catch (error) {
     // The batch request itself was answered with an error: refused (4xx) or unknown, for every row in it.
     const answer = rowOutcomeOfError(error, describeBatchError);
-    for (const { offset } of pending) answers[offset] = answer;
+    for (const { offset, request } of pending) answers[offset] = notCarriedOut(request, answer);
     return answers;
   }
 
@@ -177,9 +209,10 @@ async function sendChunk<I>(
         return;
       }
       try {
-        answers[offset] = request.answer
-          ? await request.answer(status, response?.body)
-          : subAnswer(status, response?.body, request.result);
+        answers[offset] = notCarriedOut(
+          request,
+          request.answer ? await request.answer(status, response?.body) : subAnswer(status, response?.body, request.result),
+        );
       } catch {
         answers[offset] = { status: 'unknown', reason: NO_ROW_OUTCOME, httpStatus: status };
       }
@@ -192,7 +225,7 @@ async function sendChunk<I>(
 function runGraphBatch<I>(
   client: GraphClient,
   rows: readonly I[],
-  options: { check: (row: I, index: number) => string | undefined; prepare: (row: I) => Promise<SubRequest>; chunkSize: number },
+  options: { check: (row: I, index: number) => string | undefined; prepare: (row: I, stopped: () => number | undefined) => Promise<SubRequest>; chunkSize: number },
 ): Promise<BatchOutcome> {
   return runBatch(rows, {
     check: options.check,
@@ -365,7 +398,7 @@ export function assignLicenses(client: GraphClient, rows: readonly AssignLicense
         samePair(row, index),
       ),
     chunkSize: GRAPH_BATCH_LIMIT,
-    prepare: async row => {
+    prepare: async (row, stopped) => {
       const objectId = await guard((row.user as string).trim());
       const resolved = resolveSkuId(await skus('all'), row.license as string);
       if (!resolved) throw new BatchRowNotSentError('Not sent: the license is not one the tenant subscribes to (see list_subscribed_skus).');
@@ -378,6 +411,9 @@ export function assignLicenses(client: GraphClient, rows: readonly AssignLicense
       const setUsageLocation = usageLocation !== undefined;
       try {
         if (usageLocation) {
+          // A stop in another row of the chunk (401, 403, 429) while this row was checked: no write of its own either.
+          const stop = stopped();
+          if (stop !== undefined) throw new BatchRowNotSentError(notSentAfter(stop));
           await rowWrite(client.patch(`/users/${pathSegment(objectId, 'userId')}`, { usageLocation }));
         } else {
           usageLocation = await getUserUsageLocation(client, objectId);
@@ -393,11 +429,10 @@ export function assignLicenses(client: GraphClient, rows: readonly AssignLicense
         url: `/users/${pathSegment(objectId, 'userId')}/assignLicense`,
         body: { addLicenses: [{ skuId: resolved.skuId, disabledPlans: row.disabledPlans ?? [] }], removeLicenses: [] },
         result,
-        answer: (status, body) => {
-          const answer = subAnswer(status, body, result);
-          return answer.status === 'ok' || !setUsageLocation
-            ? answer
-            : { ...answer, reason: `${answer.reason} The user's usage location was set before.` };
+        notCarriedOut: () => {
+          // The licence was not assigned: its seat is free again for a later row of the call.
+          reserved.set(resolved.skuId, (reserved.get(resolved.skuId) ?? 1) - 1);
+          return setUsageLocation ? "The user's usage location was set before." : undefined;
         },
       };
     },

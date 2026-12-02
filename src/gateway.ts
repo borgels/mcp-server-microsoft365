@@ -1046,7 +1046,7 @@ function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?:
             displayName: stringValue(row.displayName),
             userPrincipalName: stringValue(row.userPrincipalName),
             mailNickname: stringValue(row.mailNickname),
-            password: rawString(row.password),
+            password: stringValue(row.password),
             usageLocation: stringValue(row.usageLocation),
             accountEnabled: booleanValue(row.accountEnabled),
             forceChangePasswordNextSignIn: booleanValue(row.forceChangePasswordNextSignIn),

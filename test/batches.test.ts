@@ -232,6 +232,57 @@ describe('the outcome per row from Microsoft Graph JSON batching', () => {
   });
 });
 
+describe('a stop during the checks before a chunk is written', () => {
+  it('sends nothing more after a 429 to a lookup: no more lookups, no writes, no batch request', async () => {
+    const { gateway: g, writes, requests } = gateway({
+      answer: req => {
+        const path = new URL(req.url).pathname;
+        if (req.method === 'GET' && path === '/v1.0/users/u-0') return Response.json({ error: { code: 'TooManyRequests' } }, { status: 429 });
+        return ordinary(req);
+      },
+    });
+    const result = await g.callTool('assign_licenses', {
+      items: Array.from({ length: 25 }, (_, i) => ({ user: `u-${i}`, license: 'E3', usageLocation: 'DK' })),
+    });
+    const answer = answerOf(result);
+    expect(answer.unknown).toBe(0);
+    expect(answer.ok).toBe(0);
+    expect(answer.items[0]).toMatchObject({ status: 'failed', httpStatus: 429 });
+    expect(writes()).toEqual([]);
+    // The lookups that had begun may finish; no new ones start after the stop.
+    expect(requests.filter(r => new URL(r.url).pathname.startsWith('/v1.0/users/u-1')).length).toBeLessThan(25);
+    expect(result.isError).toBe(true);
+  });
+
+  it('a row whose licence was refused gives its seat back to a later row, and says its usage location was set', async () => {
+    // Two free seats; the first row's assignLicense is refused, so the third row still gets a seat.
+    const { gateway: g } = gateway({
+      answer: req => {
+        const path = new URL(req.url).pathname;
+        if (req.method === 'POST' && path === '/v1.0/users/u-1/assignLicense') return Response.json({ error: { code: 'x' } }, { status: 400 });
+        return ordinary(req);
+      },
+    });
+    const first = answerOf(await g.callTool('assign_licenses', { items: [{ user: 'u-1', license: 'E3', usageLocation: 'DK' }, { user: 'u-2', license: 'E3' }] }));
+    expect(first.items[0]).toMatchObject({ status: 'failed', reason: "Microsoft Graph refused the row with HTTP 400. The user's usage location was set before." });
+    expect(first.items[1]!.status).toBe('ok');
+  });
+
+  it('frees the seat of a refused row for the next chunk', async () => {
+    const { gateway: g } = gateway({
+      answer: req => {
+        const path = new URL(req.url).pathname;
+        if (req.method === 'POST' && /\/users\/u-(0|1)\/assignLicense$/.test(path)) return Response.json({ error: { code: 'x' } }, { status: 400 });
+        if (req.method === 'GET' && path === '/v1.0/subscribedSkus') return Response.json({ value: [{ skuId: 'sku-e3', skuPartNumber: 'SPE_E3', prepaidUnits: { enabled: 22 }, consumedUnits: 0 }] });
+        return ordinary(req);
+      },
+    });
+    // 22 seats; 20 rows in the first chunk, two of them refused; the 2 rows of the second chunk plus 2 more fit.
+    const answer = answerOf(await g.callTool('assign_licenses', { items: Array.from({ length: 24 }, (_, i) => ({ user: `u-${i}`, license: 'E3' })) }));
+    expect(answer.items.slice(20).map(item => item.status)).toEqual(['ok', 'ok', 'ok', 'ok']);
+  });
+});
+
 describe('chunks', () => {
   it('sends the directory writes 20 per batch request, in the order of the rows', async () => {
     const { gateway: g, batches, requests } = gateway();
