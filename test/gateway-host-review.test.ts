@@ -3,6 +3,7 @@
 // catalog lists every Graph request each tool makes.
 
 import { describe, expect, it } from 'vitest';
+import { withGraphBatch } from './graph-batch.js';
 import {
   GatewayConfigError,
   HOST_MODE_UNSUPPORTED,
@@ -141,6 +142,11 @@ describe('the catalog lists every request a tool makes', () => {
     create_temporary_access_pass: { user: USER_ID },
     delete_temporary_access_pass: { user: USER_ID },
     activate_pim_role: { roleDefinitionId: GROUP_ID },
+    create_users: { items: [{ displayName: 'Ny Bruger', userPrincipalName: 'new@example.com', usageLocation: 'DK' }] },
+    update_users: { items: [{ user: USER_ID, department: 'Salg' }] },
+    assign_licenses: { items: [{ user: USER_ID, license: 'ENTERPRISEPACK' }] },
+    add_group_members: { items: [{ groupId: GROUP_ID, userId: USER_ID }] },
+    remove_group_members: { items: [{ groupId: GROUP_ID, userId: USER_ID }] },
   };
 
   const pattern = (path: string) => new RegExp(`^${path.replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\\\{[a-z]+\\\}|\{[a-z]+\}/gi, '[^/]+')}$`);
@@ -168,7 +174,7 @@ describe('the catalog lists every request a tool makes', () => {
         fetchImpl: async (input, init) => {
           const req = new Request(input, init);
           requests.push(req);
-          return directory(req);
+          return withGraphBatch(directory, requests)(req);
         },
       });
       // The whole path must run: a failure would hide requests the catalog does not list.

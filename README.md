@@ -34,6 +34,33 @@ Write tools (disabled by default):
 - `create_temporary_access_pass` (passwordless first sign-in / MFA setup; regenerated until alphanumeric), `delete_temporary_access_pass`
 - `activate_pim_role` (just-in-time PIM self-activation of an *eligible* directory role, e.g. Authentication Administrator for TAP — delegated mode only)
 
+Changes in batch (disabled by default, like the write tools): each does what one
+single tool does, for **1 to 200 rows per call** (`items`), with the same checks
+per row, and writes through Microsoft Graph JSON batching (`POST /$batch`, 20
+requests per batch request; 4 against one mailbox):
+
+| Batch tool | Single tool |
+| --- | --- |
+| `create_users` | `create_user` (a login name that exists is not sent; each row returns its temporary password) |
+| `update_users` | `update_user` |
+| `assign_licenses` | `assign_license` (free seats are counted across the call) |
+| `add_group_members` | `add_group_member` |
+| `remove_group_members` | `remove_group_member` |
+| `move_messages` | `move_message` (personal, delegated access) |
+| `mark_messages` | `mark_message` (personal, delegated access) |
+| `create_events` | `create_event` (personal, delegated access) |
+
+Every row is checked before anything is sent: one bad row and nothing is sent,
+and the error names the row (`items[3]`). Then each row passes its single tool's
+checks just before its chunk is sent, the privileged-target guard included, so a
+batch can never change an administrator or a role-assignable group; a row
+refused there is `failed` and the others go on. The answer has one outcome per
+row: `ok`, `failed` (certainly not carried out, with the reason) or `unknown`
+(it may have been carried out: check it before repeating it). After a 401, 403
+or 429 no more chunks are sent. In the gateway catalog each batch tool has
+`batch: { itemsField: 'items', maxItems, itemLogFields }`, the fields of a row
+that are safe to log (ids, dates, enums; never names, addresses or free text).
+
 ## Authentication modes
 
 The server authenticates to Graph in one of three ways, chosen by which options
@@ -379,8 +406,8 @@ const mail = await gateway.callTool('search_mail', { query: 'tilbud', top: 10 })
 | Area | Read | Change |
 | --- | --- | --- |
 | Profile | `get_my_profile` | |
-| Mail | `search_mail`, `get_message`, `get_conversation`, `list_mail_folders`, `list_attachments`, `get_attachment_text`, `get_automatic_replies` | drafts: `create_draft`, `update_draft`, `create_reply_draft`, `create_forward_draft`, `delete_draft`; organising: `move_message`, `mark_message`; sending: `send_draft`, `send_mail`, `reply`, `forward`; `set_automatic_replies` |
-| Calendar | `list_calendars`, `list_events`, `get_event`, `get_schedule`, `find_meeting_times` | `create_event`, `update_event`, `respond_to_event`, `cancel_event`, `delete_event` |
+| Mail | `search_mail`, `get_message`, `get_conversation`, `list_mail_folders`, `list_attachments`, `get_attachment_text`, `get_automatic_replies` | drafts: `create_draft`, `update_draft`, `create_reply_draft`, `create_forward_draft`, `delete_draft`; organising: `move_message`, `mark_message`, in batch `move_messages`, `mark_messages`; sending: `send_draft`, `send_mail`, `reply`, `forward`; `set_automatic_replies` |
+| Calendar | `list_calendars`, `list_events`, `get_event`, `get_schedule`, `find_meeting_times` | `create_event` (in batch `create_events`), `update_event`, `respond_to_event`, `cancel_event`, `delete_event` |
 | Files | `search_files`, `list_folder`, `get_file`, `read_file_text`, `search_sites`, `list_site_drives` | `upload_file`, `upload_file_version`, `create_folder`, `move_file` |
 
 Refused before anything is sent, with a fixed text (`REFUSAL_TEXT`):

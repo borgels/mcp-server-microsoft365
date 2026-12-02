@@ -26,6 +26,18 @@ import {
   updateUser,
   type UpdateUserInput,
 } from './graph/operations.js';
+import { BatchRefusedError, batchChangedNothing, batchSummary, MAX_BATCH_ITEMS, type BatchOutcome } from './batch.js';
+import {
+  addGroupMembers,
+  assignLicenses,
+  batchInputSchema,
+  createEvents,
+  createUsers,
+  markMessages,
+  moveMessages,
+  removeGroupMembers,
+  updateUsers,
+} from './graph/batches.js';
 import { pathSegment } from './graph/path.js';
 import * as personal from './graph/personal.js';
 import { RefusedError } from './graph/personal.js';
@@ -44,6 +56,26 @@ export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
 export type GatewayJsonValue = string | number | boolean | null | GatewayJsonValue[] | { [key: string]: GatewayJsonValue };
 export type GatewayJsonObject = { [key: string]: GatewayJsonValue };
 
+export { MAX_BATCH_ITEMS } from './batch.js';
+export type { BatchItemOutcome as GatewayBatchItemOutcome, BatchOutcome as GatewayBatchOutcome, BatchStatus as GatewayBatchStatus } from './batch.js';
+
+/**
+ * A batch tool (src/batch.ts): it changes many independent rows in one call. The rows are in the input field
+ * `itemsField` (always `items`), 1 to `maxItems` of them (never more than MAX_BATCH_ITEMS, 200). Every row is checked
+ * before anything is sent, and a successful answer's `structuredContent` is a GatewayBatchOutcome: counts, and one
+ * outcome per row (`ok`, `failed` with a reason, or `unknown`: may have been carried out), tied to its row by `index`.
+ *
+ * For the host's log: `itemLogFields` names the fields of a row that are safe to log (ids, numbers, dates, enums; never
+ * names, e-mail addresses, login names or free text), so the host can write one line per row before it calls the tool,
+ * and one outcome per row after it. The call is one call for the host's permission check: the role that may use the
+ * tool may use it for every row. Each batch tool does what one single tool does, with the same checks per row.
+ */
+export interface GatewayBatch {
+  readonly itemsField: 'items';
+  readonly maxItems: number;
+  readonly itemLogFields: readonly string[];
+}
+
 export interface GatewayToolDefinition {
   name: string;
   title: string;
@@ -51,6 +83,8 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /** Present on a batch tool only (see GatewayBatch). */
+  batch?: GatewayBatch;
 }
 
 /**
@@ -129,6 +163,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: unknown };
+  /** Present on a batch tool only (see GatewayBatch). */
+  readonly batch?: GatewayBatch;
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -437,9 +473,75 @@ const directoryTools: GatewayToolDefinition[] = [
   },
 ];
 
-/** Every gateway tool: the directory tools, then the personal tools (personal-tools.ts). */
+/** A directory tool's input schema, without the fields given, as the row of its batch tool. */
+function directoryRow(name: string, omit: readonly string[] = []): GatewayJsonObject {
+  const tool = directoryTools.find(entry => entry.name === name);
+  if (!tool) throw new Error(`No directory tool ${name}`);
+  const row = structuredClone(tool.inputSchema);
+  for (const key of omit) delete (row.properties as GatewayJsonObject)[key];
+  return row;
+}
+
+const BATCH_NOTE =
+  'Every row is checked before anything is sent, then each row passes the same checks as its single tool just before it is written; the writes go through Microsoft Graph JSON batching, 20 per request. The answer has one outcome per row (ok, failed with the reason, or unknown: may have been carried out). Repeat only rows that failed.';
+
+/**
+ * The batch tools on the directory (src/batch.ts): each does what one single tool does, for up to 200 rows, with the
+ * same checks per row (the privileged-target guard for every existing user and group), and writes through `$batch`.
+ * Like the single tools, none of them can give anyone a directory role.
+ */
+const directoryBatchTools: GatewayToolDefinition[] = [
+  {
+    name: 'create_users',
+    title: 'Create Microsoft 365 users',
+    description: `Create up to ${MAX_BATCH_ITEMS} users in one call, as create_user, each with a temporary password (generated when omitted), returned per row. A userPrincipalName that already exists is not sent. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(directoryRow('create_user', ['checkExisting'])),
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['usageLocation', 'accountEnabled'] },
+  },
+  {
+    name: 'update_users',
+    title: 'Update Microsoft 365 users',
+    description: `Update attributes on up to ${MAX_BATCH_ITEMS} existing users in one call, as update_user (e.g. the same department on many users, or disable several leavers). Only provided fields change. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(directoryRow('update_user')),
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['accountEnabled', 'usageLocation'] },
+  },
+  {
+    name: 'assign_licenses',
+    title: 'Assign licenses to users',
+    description: `Assign a license to each of up to ${MAX_BATCH_ITEMS} users in one call, as assign_license: usageLocation is set first when given, and a row is not sent when no seat is left. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(directoryRow('assign_license')),
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['license', 'usageLocation'] },
+  },
+  {
+    name: 'add_group_members',
+    title: 'Add group members',
+    description: `Add up to ${MAX_BATCH_ITEMS} users to groups in one call (one user and one group per row), as add_group_member. A user who is already a member counts as done. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(directoryRow('add_group_member')),
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['groupId'] },
+  },
+  {
+    name: 'remove_group_members',
+    title: 'Remove group members',
+    description: `Remove up to ${MAX_BATCH_ITEMS} users from groups in one call (one user and one group per row), as remove_group_member. A user who is not a member counts as done. ${BATCH_NOTE}`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: batchInputSchema(directoryRow('remove_group_member')),
+    batch: { itemsField: 'items', maxItems: MAX_BATCH_ITEMS, itemLogFields: ['groupId'] },
+  },
+];
+
+/** Every gateway tool: the directory tools and their batch tools, then the personal tools (personal-tools.ts). */
 export const microsoft365GatewayTools: GatewayToolDefinition[] = [
   ...directoryTools,
+  ...directoryBatchTools,
   ...personalTools.map(({ upstream: _upstream, permissions: _permissions, ...definition }) => structuredClone(definition) as GatewayToolDefinition),
 ];
 
@@ -509,6 +611,29 @@ const UPSTREAM: Readonly<Record<string, readonly GatewayUpstreamOperation[]>> = 
   ],
 };
 
+/** The JSON batch request that carries the writes of a batch tool; each write is listed with its single tool's requests. */
+const GRAPH_BATCH: GatewayUpstreamOperation = { method: 'POST', path: '/$batch' };
+
+/** Each directory batch tool's requests: its single tool's, and the batch request. */
+const BATCH_UPSTREAM: Readonly<Record<string, readonly GatewayUpstreamOperation[]>> = {
+  create_users: [...(UPSTREAM.create_user ?? []), GRAPH_BATCH],
+  update_users: [...(UPSTREAM.update_user ?? []), GRAPH_BATCH],
+  assign_licenses: [...(UPSTREAM.assign_license ?? []), GRAPH_BATCH],
+  add_group_members: [...(UPSTREAM.add_group_member ?? []), GRAPH_BATCH],
+  remove_group_members: [...(UPSTREAM.remove_group_member ?? []), GRAPH_BATCH],
+};
+
+/** A batch tool's `batch`, checked: 1 to MAX_BATCH_ITEMS rows, the same limit its input schema enforces. */
+function checkedBatch(tool: GatewayToolDefinition): GatewayBatch {
+  const batch = tool.batch as GatewayBatch;
+  if (!Number.isInteger(batch.maxItems) || batch.maxItems < 1 || batch.maxItems > MAX_BATCH_ITEMS) {
+    throw new Error(`${tool.name}: a batch tool takes 1 to ${MAX_BATCH_ITEMS} rows per call.`);
+  }
+  const items = (tool.inputSchema.properties as Record<string, { maxItems?: unknown }> | undefined)?.items;
+  if (items?.maxItems !== batch.maxItems) throw new Error(`${tool.name}: batch.maxItems must equal the limit of its items.`);
+  return { itemsField: 'items', maxItems: batch.maxItems, itemLogFields: [...batch.itemLogFields] };
+}
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object') {
     for (const entry of Object.values(value as Record<string, unknown>)) deepFreeze(entry);
@@ -523,11 +648,12 @@ function deepFreeze<T>(value: T): T {
  * their own permission model from it without creating an instance.
  */
 export const microsoft365ToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze([
-  ...directoryTools.map(tool => {
-    const upstream = UPSTREAM[tool.name];
+  ...[...directoryTools, ...directoryBatchTools].map(tool => {
+    const upstream = UPSTREAM[tool.name] ?? BATCH_UPSTREAM[tool.name];
     if (!upstream) throw new Error(`No upstream list for the gateway tool ${tool.name}`);
     return {
       ...structuredClone(tool),
+      ...(tool.batch ? { batch: checkedBatch(tool) } : {}),
       upstream: upstream.map(operation => ({ ...operation })),
       broad: false,
       access: 'application' as const,
@@ -535,12 +661,18 @@ export const microsoft365ToolCatalog: readonly GatewayToolCatalogEntry[] = deepF
   }),
   ...personalTools.map(({ upstream, permissions, ...tool }) => ({
     ...(structuredClone(tool) as GatewayToolDefinition),
+    ...(tool.batch ? { batch: checkedBatch(tool) } : {}),
     upstream: upstream.map(operation => ({ ...operation })),
     broad: false,
     access: 'delegated' as const,
     permissions: [...permissions],
   })),
 ]);
+
+/** True for a batch tool's name. */
+function isBatchTool(name: string): boolean {
+  return microsoft365ToolCatalog.some(entry => entry.name === name && entry.batch !== undefined);
+}
 
 /** The kind of access each tool is offered for in host mode. */
 const ACCESS_OF: ReadonlyMap<string, Microsoft365Access> = new Map(microsoft365ToolCatalog.map(entry => [entry.name, entry.access]));
@@ -625,7 +757,8 @@ function createHostGateway(options: Microsoft365GatewayOptions, hostPolicy: Micr
       const invalid = invalidInput(tool, input);
       if (invalid) return withoutToken(errorResult(`Invalid input for ${tool.name}: ${INVALID_TEXT[invalid]}`), accessToken);
       try {
-        return withoutToken(await inner.callTool(tool.name, input), accessToken);
+        // A withheld batch never reads as if nothing happened: its rows may have been carried out.
+        return withoutToken(await inner.callTool(tool.name, input), accessToken, isBatchTool(tool.name));
       } catch (error) {
         if (error instanceof GraphHttpError) {
           // The status and request id as metadata, checked against the token like the rest of the result, then
@@ -650,7 +783,7 @@ function definedOnly(value: Partial<ProtectionPolicy>): Partial<ProtectionPolicy
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as Partial<ProtectionPolicy>;
 }
 
-type InvalidInput = 'not_object' | 'unknown_field' | 'wrong_type' | 'out_of_range' | 'missing_field';
+type InvalidInput = 'not_object' | 'unknown_field' | 'wrong_type' | 'out_of_range' | 'missing_field' | 'row_count';
 
 /** The fixed text for each kind of invalid input. */
 const INVALID_TEXT: Readonly<Record<InvalidInput, string>> = {
@@ -659,36 +792,71 @@ const INVALID_TEXT: Readonly<Record<InvalidInput, string>> = {
   wrong_type: 'a field has the wrong type.',
   out_of_range: 'a number is outside its range.',
   missing_field: 'a required field is missing.',
+  row_count: 'the number of rows is outside the range the tool takes.',
 };
+
+interface SchemaNode {
+  type?: string;
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  maxItems?: number;
+  items?: SchemaNode;
+  properties?: Record<string, SchemaNode>;
+  required?: string[];
+}
 
 /** Checks the input against the tool's schema: an object, known fields only, types, ranges, required fields. */
 function invalidInput(tool: GatewayToolDefinition, input: unknown): InvalidInput | undefined {
+  return invalidObject(tool.inputSchema as SchemaNode, input);
+}
+
+function invalidObject(schema: SchemaNode, input: unknown): InvalidInput | undefined {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return 'not_object';
-  const properties = (tool.inputSchema.properties ?? {}) as Record<string, { type?: string; minimum?: number; maximum?: number }>;
+  const properties = schema.properties ?? {};
   for (const [key, value] of Object.entries(input)) {
-    const schema = Object.prototype.hasOwnProperty.call(properties, key) ? properties[key] : undefined;
-    if (!schema) return 'unknown_field';
-    const type = schema.type;
-    const ok =
-      type === 'string'
-        ? typeof value === 'string'
-        : type === 'number'
-          ? typeof value === 'number' && Number.isFinite(value)
-          : type === 'boolean'
-            ? typeof value === 'boolean'
-            : type === 'array'
-              ? Array.isArray(value) && value.every(item => typeof item === 'string')
-              : true;
-    if (!ok) return 'wrong_type';
-    if (typeof value === 'number') {
-      if (typeof schema.minimum === 'number' && value < schema.minimum) return 'out_of_range';
-      if (typeof schema.maximum === 'number' && value > schema.maximum) return 'out_of_range';
-    }
+    const field = Object.prototype.hasOwnProperty.call(properties, key) ? properties[key] : undefined;
+    if (!field) return 'unknown_field';
+    const invalid = invalidValue(field, value);
+    if (invalid) return invalid;
   }
-  for (const key of (tool.inputSchema.required ?? []) as string[]) {
+  for (const key of schema.required ?? []) {
     if (!Object.prototype.hasOwnProperty.call(input, key)) return 'missing_field';
   }
   return undefined;
+}
+
+/**
+ * One value against its schema. An array is of strings, unless its items are objects: the rows of a batch tool, each
+ * checked like an input of its own.
+ */
+function invalidValue(schema: SchemaNode, value: unknown): InvalidInput | undefined {
+  switch (schema.type) {
+    case 'string':
+      return typeof value === 'string' ? undefined : 'wrong_type';
+    case 'number':
+      if (typeof value !== 'number' || !Number.isFinite(value)) return 'wrong_type';
+      if (typeof schema.minimum === 'number' && value < schema.minimum) return 'out_of_range';
+      if (typeof schema.maximum === 'number' && value > schema.maximum) return 'out_of_range';
+      return undefined;
+    case 'boolean':
+      return typeof value === 'boolean' ? undefined : 'wrong_type';
+    case 'array': {
+      if (!Array.isArray(value)) return 'wrong_type';
+      if (typeof schema.minItems === 'number' && value.length < schema.minItems) return 'row_count';
+      if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) return 'row_count';
+      if (schema.items?.type === 'object') {
+        for (const row of value) {
+          const invalid = invalidObject(schema.items, row);
+          if (invalid) return invalid === 'not_object' ? 'wrong_type' : invalid;
+        }
+        return undefined;
+      }
+      return value.every(item => typeof item === 'string') ? undefined : 'wrong_type';
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** Pieces of this many characters of the token may not appear in a request id. */
@@ -716,9 +884,14 @@ function withFailureInForm(result: GatewayToolResult): GatewayToolResult {
   return checked === undefined ? rest : { ...rest, failure: checked };
 }
 
+/** The text of a batch's answer that was withheld: its rows may have been carried out. */
+export const BATCH_RESULT_WITHHELD =
+  'The answer was withheld. This was a batch: its rows may have been carried out, so check them in Microsoft 365 before repeating any of them.';
+
 /** A result that holds the instance's token anywhere (it never should) is withheld whole. */
-function withoutToken(result: GatewayToolResult, token: string): GatewayToolResult {
-  return JSON.stringify(result).includes(token) ? errorResult('The answer was withheld.') : result;
+function withoutToken(result: GatewayToolResult, token: string, batch = false): GatewayToolResult {
+  if (!JSON.stringify(result).includes(token)) return result;
+  return errorResult(batch ? BATCH_RESULT_WITHHELD : 'The answer was withheld.');
 }
 
 function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?: ProtectionPolicy) {
@@ -867,6 +1040,34 @@ function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?:
               directoryScopeId: stringValue(input.directoryScopeId),
             }),
           );
+
+        case 'create_users':
+          return batchResult(createUsers(client, rowsOf(input, row => ({
+            displayName: stringValue(row.displayName),
+            userPrincipalName: stringValue(row.userPrincipalName),
+            mailNickname: stringValue(row.mailNickname),
+            password: rawString(row.password),
+            usageLocation: stringValue(row.usageLocation),
+            accountEnabled: booleanValue(row.accountEnabled),
+            forceChangePasswordNextSignIn: booleanValue(row.forceChangePasswordNextSignIn),
+          }))));
+
+        case 'update_users':
+          return batchResult(updateUsers(client, rowsOf(input, row => ({ user: stringValue(row.user), ...updateUserPatch(row) })), policy));
+
+        case 'assign_licenses':
+          return batchResult(assignLicenses(client, rowsOf(input, row => ({
+            user: stringValue(row.user),
+            license: stringValue(row.license),
+            usageLocation: stringValue(row.usageLocation),
+            disabledPlans: stringArray(row.disabledPlans),
+          })), policy));
+
+        case 'add_group_members':
+          return batchResult(addGroupMembers(client, rowsOf(input, groupMemberRow), policy));
+
+        case 'remove_group_members':
+          return batchResult(removeGroupMembers(client, rowsOf(input, groupMemberRow), policy));
 
         default:
           if (PERSONAL_TOOL_NAMES.has(toolName)) return callPersonalTool(client, toolName, input);
@@ -1065,6 +1266,35 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
         'Moved file.',
         await personal.moveFile(client, { driveId: s('driveId'), itemId: req('itemId'), newName: s('newName'), newParentId: s('newParentId') }),
       );
+    case 'move_messages':
+      return batchResult(moveMessages(client, rowsOf(input, row => ({ messageId: stringValue(row.messageId), destination: stringValue(row.destination) }))));
+    case 'mark_messages':
+      return batchResult(
+        markMessages(client, rowsOf(input, row => ({
+          messageId: stringValue(row.messageId),
+          isRead: booleanValue(row.isRead),
+          flag: stringValue(row.flag),
+          categories: stringArray(row.categories),
+        }))),
+      );
+    case 'create_events':
+      return batchResult(
+        createEvents(client, rowsOf(input, row => ({
+          subject: rawString(row.subject),
+          start: stringValue(row.start),
+          end: stringValue(row.end),
+          timeZone: stringValue(row.timeZone),
+          allDay: booleanValue(row.allDay),
+          body: rawString(row.body),
+          bodyType: stringValue(row.bodyType),
+          location: rawString(row.location),
+          attendees: stringArray(row.attendees),
+          optionalAttendees: stringArray(row.optionalAttendees),
+          isOnlineMeeting: booleanValue(row.isOnlineMeeting),
+          showAs: stringValue(row.showAs),
+          calendarId: stringValue(row.calendarId),
+        }))),
+      );
     default:
       return errorResult(`Unsupported Microsoft 365 gateway tool: ${toolName}`);
   }
@@ -1141,6 +1371,33 @@ function updateUserPatch(input: GatewayJsonObject): UpdateUserInput {
   const businessPhones = stringArray(input.businessPhones);
   if (businessPhones) patch.businessPhones = businessPhones;
   return patch;
+}
+
+/** The rows of a batch tool's input, each as `parse` reads it; a row that is not an object reads as an empty one. */
+function rowsOf<T>(input: GatewayJsonObject, parse: (row: GatewayJsonObject) => T): T[] {
+  const items = Array.isArray(input.items) ? input.items : [];
+  return items.map(item => parse(typeof item === 'object' && item !== null && !Array.isArray(item) ? item : {}));
+}
+
+function groupMemberRow(row: GatewayJsonObject): { groupId?: string; userId?: string } {
+  return { groupId: stringValue(row.groupId), userId: stringValue(row.userId) };
+}
+
+/**
+ * A batch's answer (src/batch.ts): the summary for the AI, and the outcome per row as structuredContent. An error only
+ * when every row certainly failed, or when a row did not pass the check and nothing was sent.
+ */
+async function batchResult(run: Promise<BatchOutcome>): Promise<GatewayToolResult> {
+  let outcome: BatchOutcome;
+  try {
+    outcome = await run;
+  } catch (error) {
+    // The check's text names the rows by index and repeats nothing of their values.
+    if (error instanceof BatchRefusedError) return errorResult(error.message);
+    throw error;
+  }
+  const result = jsonResult(batchSummary(outcome), outcome);
+  return batchChangedNothing(outcome) ? { ...result, isError: true } : result;
 }
 
 function jsonResult(text: string, structuredContent: unknown): GatewayToolResult {

@@ -17,6 +17,8 @@ import {
   setUsageLocation,
   updateUser,
 } from '../graph/operations.js';
+import { BatchRefusedError, batchChangedNothing, batchItems, batchOutputShape, batchSummary, MAX_BATCH_ITEMS, type BatchOutcome } from '../batch.js';
+import { addGroupMembers, assignLicenses, createUsers, removeGroupMembers, updateUsers } from '../graph/batches.js';
 import { pathSegment } from '../graph/path.js';
 import { protectionPolicyFromEnv, type ProtectionPolicy } from '../graph/protection.js';
 
@@ -49,6 +51,27 @@ const usageLocation = z
   .trim()
   .regex(/^[A-Za-z]{2}$/, 'Use an ISO 3166-1 alpha-2 country code, e.g. "DK".');
 const selectShape = z.array(z.string().trim().min(1)).max(50).optional();
+/** The fields update_user (and each row of update_users) may change. */
+const updateUserShape = {
+  accountEnabled: z.boolean().optional(),
+  displayName: z.string().trim().min(1).optional(),
+  givenName: z.string().trim().min(1).optional(),
+  surname: z.string().trim().min(1).optional(),
+  jobTitle: z.string().trim().min(1).optional(),
+  department: z.string().trim().min(1).optional(),
+  companyName: z.string().trim().min(1).optional(),
+  employeeType: z.string().trim().min(1).optional(),
+  mobilePhone: z.string().trim().min(1).optional(),
+  streetAddress: z.string().trim().min(1).optional(),
+  city: z.string().trim().min(1).optional(),
+  postalCode: z.string().trim().min(1).optional(),
+  state: z.string().trim().min(1).optional(),
+  country: z.string().trim().min(1).optional(),
+  officeLocation: z.string().trim().min(1).optional(),
+  usageLocation: usageLocation.optional(),
+  otherMails: z.array(z.string().trim().min(1)).max(10).optional(),
+  businessPhones: z.array(z.string().trim().min(1)).max(10).optional(),
+};
 const listShape = {
   top: z.number().int().min(1).max(999).optional(),
   filter: z.string().trim().min(1).optional(),
@@ -344,27 +367,7 @@ export function registerMicrosoft365Tools(server: McpServer, client: GraphClient
       title: 'Update Microsoft 365 User',
       description:
         'Update attributes on an existing user (PATCH). Use accountEnabled to enable/disable an existing account (e.g. activate a pre-created hire or disable a leaver). Only provided fields are changed.',
-      inputSchema: {
-        user: userRef,
-        accountEnabled: z.boolean().optional(),
-        displayName: z.string().trim().min(1).optional(),
-        givenName: z.string().trim().min(1).optional(),
-        surname: z.string().trim().min(1).optional(),
-        jobTitle: z.string().trim().min(1).optional(),
-        department: z.string().trim().min(1).optional(),
-        companyName: z.string().trim().min(1).optional(),
-        employeeType: z.string().trim().min(1).optional(),
-        mobilePhone: z.string().trim().min(1).optional(),
-        streetAddress: z.string().trim().min(1).optional(),
-        city: z.string().trim().min(1).optional(),
-        postalCode: z.string().trim().min(1).optional(),
-        state: z.string().trim().min(1).optional(),
-        country: z.string().trim().min(1).optional(),
-        officeLocation: z.string().trim().min(1).optional(),
-        usageLocation: usageLocation.optional(),
-        otherMails: z.array(z.string().trim().min(1)).max(10).optional(),
-        businessPhones: z.array(z.string().trim().min(1)).max(10).optional(),
-      },
+      inputSchema: { user: userRef, ...updateUserShape },
       annotations: WRITE_TOOL_ANNOTATIONS,
     },
     async input => {
@@ -429,6 +432,95 @@ export function registerMicrosoft365Tools(server: McpServer, client: GraphClient
     async input => runTool(async () => jsonToolResult(await deleteTemporaryAccessPass(client, input.user, input.methodId, policy))),
   );
 
+  // --- Changes in batch (src/batch.ts) -------------------------------------------
+  // Each does what one single tool above does, for up to 200 rows, with the same checks per row, and writes through
+  // Microsoft Graph JSON batching (20 per request). The answer has one outcome per row.
+
+  const batchNote =
+    'Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been carried out). Repeat only rows that failed.';
+  const batchConfig = { outputSchema: batchOutputShape() };
+
+  register(
+    'create_users',
+    {
+      title: 'Create Microsoft 365 Users',
+      description: `Create up to ${MAX_BATCH_ITEMS} users in one call, as create_user, each with a temporary password (generated when omitted), returned per row. ${batchNote}`,
+      inputSchema: {
+        items: batchItems(
+          z.strictObject({
+            displayName: z.string().trim().min(1),
+            userPrincipalName: z.string().trim().min(3),
+            mailNickname: z.string().trim().min(1).optional(),
+            password: z.string().min(8).optional(),
+            usageLocation: usageLocation.optional(),
+            accountEnabled: z.boolean().optional(),
+            forceChangePasswordNextSignIn: z.boolean().optional(),
+          }),
+        ),
+      },
+      ...batchConfig,
+      annotations: WRITE_TOOL_ANNOTATIONS,
+    },
+    async input => runBatchTool(() => createUsers(client, input.items)),
+  );
+
+  register(
+    'update_users',
+    {
+      title: 'Update Microsoft 365 Users',
+      description: `Update attributes on up to ${MAX_BATCH_ITEMS} existing users in one call, as update_user. Only provided fields change. ${batchNote}`,
+      inputSchema: { items: batchItems(z.strictObject({ user: userRef, ...updateUserShape })) },
+      ...batchConfig,
+      annotations: WRITE_TOOL_ANNOTATIONS,
+    },
+    async input => runBatchTool(() => updateUsers(client, input.items, policy)),
+  );
+
+  register(
+    'assign_licenses',
+    {
+      title: 'Assign Licenses To Users',
+      description: `Assign a license to each of up to ${MAX_BATCH_ITEMS} users in one call, as assign_license. ${batchNote}`,
+      inputSchema: {
+        items: batchItems(
+          z.strictObject({
+            user: userRef,
+            license,
+            usageLocation: usageLocation.optional(),
+            disabledPlans: z.array(z.string().trim().min(1)).max(200).optional(),
+          }),
+        ),
+      },
+      ...batchConfig,
+      annotations: WRITE_TOOL_ANNOTATIONS,
+    },
+    async input => runBatchTool(() => assignLicenses(client, input.items, policy)),
+  );
+
+  register(
+    'add_group_members',
+    {
+      title: 'Add Group Members',
+      description: `Add up to ${MAX_BATCH_ITEMS} users to groups in one call (one group and one user per row), as add_group_member. ${batchNote}`,
+      inputSchema: { items: batchItems(z.strictObject({ groupId, userId: userRef })) },
+      ...batchConfig,
+      annotations: WRITE_TOOL_ANNOTATIONS,
+    },
+    async input => runBatchTool(() => addGroupMembers(client, input.items, policy)),
+  );
+
+  register(
+    'remove_group_members',
+    {
+      title: 'Remove Group Members',
+      description: `Remove up to ${MAX_BATCH_ITEMS} users from groups in one call (one group and one user per row), as remove_group_member. ${batchNote}`,
+      inputSchema: { items: batchItems(z.strictObject({ groupId, userId: userRef })) },
+      ...batchConfig,
+      annotations: DESTRUCTIVE_TOOL_ANNOTATIONS,
+    },
+    async input => runBatchTool(() => removeGroupMembers(client, input.items, policy)),
+  );
+
   register(
     'activate_pim_role',
     {
@@ -456,6 +548,28 @@ async function runTool(call: () => Promise<ReturnType<typeof jsonToolResult>>) {
       content: [{ type: 'text' as const, text: formatUnknownError(error) }],
     };
   }
+}
+
+/**
+ * A batch tool's answer: what happened to the rows first, then the outcome per row (also as structuredContent). An
+ * error only when every row certainly failed, or when a row did not pass the check and nothing was sent.
+ */
+async function runBatchTool(run: () => Promise<BatchOutcome>) {
+  let outcome: BatchOutcome;
+  try {
+    outcome = await run();
+  } catch (error) {
+    const text = error instanceof BatchRefusedError ? error.message : formatUnknownError(error);
+    return { isError: true, content: [{ type: 'text' as const, text }] };
+  }
+  return {
+    ...(batchChangedNothing(outcome) ? { isError: true } : {}),
+    content: [
+      { type: 'text' as const, text: batchSummary(outcome) },
+      { type: 'text' as const, text: JSON.stringify(outcome, null, 2) },
+    ],
+    structuredContent: outcome as unknown as Record<string, unknown>,
+  };
 }
 
 function readQuery(input: {

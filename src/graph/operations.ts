@@ -56,7 +56,7 @@ export function generateTempPassword(): string {
   return `${material}Aa1!`;
 }
 
-async function upnExists(client: GraphClient, userPrincipalName: string): Promise<boolean> {
+export async function upnExists(client: GraphClient, userPrincipalName: string): Promise<boolean> {
   try {
     await client.get(`/users/${pathSegment(userPrincipalName, 'userPrincipalName')}`, { $select: 'id' });
     return true;
@@ -160,7 +160,7 @@ export async function listSubscribedSkus(client: GraphClient): Promise<Subscribe
   return response.data?.value ?? [];
 }
 
-async function getUserUsageLocation(client: GraphClient, userId: string): Promise<string | undefined> {
+export async function getUserUsageLocation(client: GraphClient, userId: string): Promise<string | undefined> {
   const response = await client.get<{ usageLocation?: string | null }>(`/users/${pathSegment(userId, 'userId')}`, {
     $select: 'usageLocation',
   });
@@ -281,7 +281,7 @@ export async function removeGroupMember(
 }
 
 /** Whether `userObjectId` is a direct member of the group. Throws when the member list cannot be read. */
-async function isDirectMember(client: GraphClient, groupObjectId: string, userObjectId: string): Promise<boolean> {
+export async function isDirectMember(client: GraphClient, groupObjectId: string, userObjectId: string): Promise<boolean> {
   const members = await listAll<{ id?: string }>(client, `/groups/${pathSegment(groupObjectId, 'groupId')}/members`, {
     $select: 'id',
     $top: '999',
@@ -312,7 +312,7 @@ export interface UpdateUserInput {
   businessPhones?: string[];
 }
 
-const UPDATE_USER_FIELDS: readonly (keyof UpdateUserInput)[] = [
+export const UPDATE_USER_FIELDS: readonly (keyof UpdateUserInput)[] = [
   'accountEnabled',
   'displayName',
   'givenName',
@@ -409,7 +409,7 @@ export async function setManager(
   return { userId, managerId, managerObjectId };
 }
 
-const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** An object id passes through; anything else is looked up as a user. */
 async function resolveObjectId(client: GraphClient, ref: string): Promise<string> {
@@ -629,7 +629,7 @@ function isAlreadyMemberError(error: unknown): boolean {
   return /already exist|already a member|added object references already exist/i.test(error.message);
 }
 
-function defaultMailNickname(userPrincipalName: string): string {
+export function defaultMailNickname(userPrincipalName: string): string {
   const local = userPrincipalName.split('@')[0] ?? userPrincipalName;
   const cleaned = local.replace(/[^A-Za-z0-9._-]/g, '');
   return cleaned || 'user';
