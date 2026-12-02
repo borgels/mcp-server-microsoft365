@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.9.0
+
+- Spreadsheets from mail and files (#64), all three `read`, on the person's own
+  access (`Mail.Read`, `Files.Read.All`; no new consent):
+  - `read_spreadsheet`: an .xlsx/.xlsm workbook or a .csv/.tsv file from
+    OneDrive or SharePoint (`itemId`, `driveId`) or a mail attachment
+    (`messageId`, `attachmentId`). The answer lists the sheets and gives the
+    rows of one sheet or area (`sheet`, `range` in A1 notation) as a table with
+    column names from the header row (`headerRow`, 0 for none), a page at a
+    time (`offset`, `limit`, at most 5,000 rows and 100,000 cells per call,
+    `nextOffset` and `truncated` saying which limit was reached). Formulas give
+    the value Excel saved with them and are never evaluated; dates come as ISO
+    dates by their cell style (1900 and 1904 date systems). CSV: comma,
+    semicolon, tab or pipe, found from the file or given, Danish numbers
+    (`1.234,50`) found or given (`decimalSeparator`), UTF-8, UTF-16 and
+    Windows-1252; a number with a leading zero or more than 15 digits stays text.
+  - `collect_spreadsheet_attachments`: the rows of every spreadsheet attached
+    to the mail of a period (`receivedAfter`, `receivedBefore`, `from`,
+    `folder`), in one table with `sender`, `received`, `fileName` and `sheet`
+    first and the files' columns joined by name, plus a list of every file and
+    whether it was read, or why not. `collect_spreadsheets_in_folder`: the same
+    for the files in one folder (not its subfolders), with `fileName`,
+    `modified` and `sheet`. At most 100 files, 20,000 rows, 200,000 cells and
+    100 MB downloaded per call, of the newest 250 messages with attachments;
+    `truncated` says which limit was reached. A 401, 403 or 429 stops the call.
+  - Read in memory and never kept: nothing is written to disk or cached. The
+    .xlsx reader is our own, on Node's zlib, with no new dependency: every part
+    is inflated with a hard output cap (`maxOutputLength`, 64 MB a part, 128 MB
+    a workbook), whatever sizes the zip claims, and at most 5,000 zip entries;
+    files over 10 MB are refused before they are fetched. A DOCTYPE is refused,
+    so no XML entity is ever expanded. Old .xls, .xlsb and password-protected
+    workbooks are refused with their own reason.
+- `search_mail`: `hasAttachments`, and `attachmentType` (`spreadsheet`, `xlsx`,
+  `csv`, `pdf`, `word`, `image`), which keeps the messages found that have an
+  attachment of that kind, each with those attachments listed (name, type,
+  size; never content).
+- `get_attachment_text` and `read_file_text` refuse an Excel file, and a CSV
+  file over 1 MB, with `use_read_spreadsheet`, which names the tool that reads
+  it. New refusal codes in `REFUSAL_TEXT`: `use_read_spreadsheet`,
+  `source_missing`, `not_spreadsheet`, `spreadsheet_format`,
+  `spreadsheet_too_large`, `spreadsheet_unpacked_too_large`,
+  `spreadsheet_invalid`, `sheet_not_found`.
+- A file's content is downloaded as bytes (it was decoded as UTF-8 and encoded
+  again, which changed nothing for text but would have broken a workbook).
+
 ## 0.8.0
 
 - Changes in batch (#61): `create_users`, `update_users`, `assign_licenses`,

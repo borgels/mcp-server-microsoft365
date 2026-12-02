@@ -409,6 +409,7 @@ const mail = await gateway.callTool('search_mail', { query: 'tilbud', top: 10 })
 | Mail | `search_mail`, `get_message`, `get_conversation`, `list_mail_folders`, `list_attachments`, `get_attachment_text`, `get_automatic_replies` | drafts: `create_draft`, `update_draft`, `create_reply_draft`, `create_forward_draft`, `delete_draft`; organising: `move_message`, `mark_message`, in batch `move_messages`, `mark_messages`; sending: `send_draft`, `send_mail`, `reply`, `forward`; `set_automatic_replies` |
 | Calendar | `list_calendars`, `list_events`, `get_event`, `get_schedule`, `find_meeting_times` | `create_event` (in batch `create_events`), `update_event`, `respond_to_event`, `cancel_event`, `delete_event` |
 | Files | `search_files`, `list_folder`, `get_file`, `read_file_text`, `search_sites`, `list_site_drives` | `upload_file`, `upload_file_version`, `create_folder`, `move_file` |
+| Spreadsheets | `read_spreadsheet`, `collect_spreadsheet_attachments`, `collect_spreadsheets_in_folder` | |
 
 Refused before anything is sent, with a fixed text (`REFUSAL_TEXT`):
 changing or deleting a message that is not a draft, deleting an event that
@@ -424,6 +425,20 @@ ones stay in the version history). `read_file_text` and
 fetched at the short-lived download address Graph redirects to, which must
 be on `*.sharepoint.com`, without the access token.
 
+Spreadsheets (.xlsx, .xlsm, .csv, .tsv) are read in memory and never kept:
+`read_spreadsheet` gives the sheets and a page of rows of one sheet or area,
+with column names from the header row; `collect_spreadsheet_attachments`
+gathers the rows of every spreadsheet attached to the mail of a period, and
+`collect_spreadsheets_in_folder` those in one folder, in one table with
+where each row came from and a list of the files not read and why. Formulas
+give the value Excel saved and are never evaluated. Files over 10 MB are
+refused before they are fetched; every part of a workbook is unpacked with a
+hard output cap (64 MB a part, 128 MB a workbook) whatever the zip claims;
+a collecting call reads at most 100 files and returns at most 20,000 rows.
+Old .xls, .xlsb and password-protected workbooks are refused with their own
+reason. `search_mail` can keep to messages with attachments
+(`hasAttachments`) or with an attachment of one kind (`attachmentType`).
+
 Not tools, on purpose: inbox rules and forwarding settings, mailbox settings
 other than the automatic reply, permanent deletion of mail, deletion of sent
 mail, deletion of files and versions, sharing links and permissions, and
@@ -435,7 +450,7 @@ besides `openid`, `profile`, `email` and `offline_access`):
 | Permission | Tools |
 | --- | --- |
 | `User.Read` | `get_my_profile` |
-| `Mail.ReadWrite` | the mail reads (`Mail.Read`), drafts, `move_message`, `mark_message` |
+| `Mail.ReadWrite` | the mail reads (`Mail.Read`, also `read_spreadsheet` on an attachment and `collect_spreadsheet_attachments`), drafts, `move_message`, `mark_message` |
 | `Mail.Send` | `send_draft`, `send_mail`, `reply`, `forward` |
 | `MailboxSettings.ReadWrite` | `get_automatic_replies`, `set_automatic_replies` |
 | `Calendars.ReadWrite` | the calendar reads (`Calendars.Read`) and changes |

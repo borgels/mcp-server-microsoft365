@@ -274,9 +274,10 @@ export class GraphClient {
       void response.body?.cancel().catch(() => undefined);
       throw new GraphHttpError({ status: response.status, method: 'GET', url: `${parsed.origin}/`, requestId: requestIdFrom(response.headers) });
     }
-    const { text, exceeded } = await readTextUpTo(response, maxBytes);
-    if (exceeded) throw new Error('The file is larger than the limit.');
-    return Buffer.from(text, 'utf8');
+    // The bytes as they are: a spreadsheet is not text, and a text file is decoded by its caller.
+    const { bytes, exceeded } = await readBytesUpTo(response, maxBytes);
+    if (exceeded) throw new DownloadTooLargeError();
+    return bytes;
   }
 
   /** URL for a `directoryObjects/{id}` reference, used by `$ref` membership calls. */
@@ -514,8 +515,21 @@ async function readErrorBody(response: Response): Promise<unknown> {
 }
 
 async function readTextUpTo(response: Response, limit: number): Promise<{ text: string; exceeded: boolean }> {
+  const { bytes, exceeded } = await readBytesUpTo(response, limit);
+  return { text: bytes.toString('utf8'), exceeded };
+}
+
+/** A download that was larger than its limit: nothing of it is kept. */
+export class DownloadTooLargeError extends Error {
+  constructor() {
+    super('The file is larger than the limit.');
+    this.name = 'DownloadTooLargeError';
+  }
+}
+
+async function readBytesUpTo(response: Response, limit: number): Promise<{ bytes: Buffer; exceeded: boolean }> {
   if (!response.body) {
-    return { text: '', exceeded: false };
+    return { bytes: Buffer.alloc(0), exceeded: false };
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -536,7 +550,7 @@ async function readTextUpTo(response: Response, limit: number): Promise<{ text: 
     chunks.push(value);
     total += value.byteLength;
   }
-  return { text: Buffer.concat(chunks).toString('utf8'), exceeded };
+  return { bytes: Buffer.concat(chunks), exceeded };
 }
 
 function isRedirect(status: number): boolean {

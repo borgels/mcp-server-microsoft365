@@ -10,6 +10,7 @@
 import type { GraphClient, GraphQueryValue } from './client.js';
 import { GraphHttpError } from '../errors.js';
 import { pathSegment } from './path.js';
+import { extensionOf, isSpreadsheetName } from '../spreadsheet.js';
 
 /** Why a change was refused before anything was sent. The code is the message, and both are fixed. */
 export type RefusalCode =
@@ -24,7 +25,15 @@ export type RefusalCode =
   | 'content_missing'
   | 'content_too_large'
   | 'invalid_value'
-  | 'not_text';
+  | 'not_text'
+  | 'use_read_spreadsheet'
+  | 'source_missing'
+  | 'not_spreadsheet'
+  | 'spreadsheet_format'
+  | 'spreadsheet_too_large'
+  | 'spreadsheet_unpacked_too_large'
+  | 'spreadsheet_invalid'
+  | 'sheet_not_found';
 
 export class RefusedError extends Error {
   readonly code: RefusalCode;
@@ -49,6 +58,14 @@ export const REFUSAL_TEXT: Readonly<Record<RefusalCode, string>> = {
   content_too_large: 'Refused: the content is larger than 4 MB.',
   invalid_value: 'Refused: a value is not one the tool takes.',
   not_text: 'Refused: the file is not a text file of at most 1 MB.',
+  use_read_spreadsheet: 'Refused: the file is a spreadsheet or a CSV file larger than 1 MB; read it with read_spreadsheet.',
+  source_missing: 'Refused: give either a file (itemId, with driveId outside the own OneDrive) or an attachment (messageId and attachmentId).',
+  not_spreadsheet: 'Refused: the file is not a spreadsheet (.xlsx, .xlsm, .csv or .tsv).',
+  spreadsheet_format: 'Refused: old .xls files, .xlsb files and password-protected workbooks cannot be read; save the file as .xlsx or .csv.',
+  spreadsheet_too_large: 'Refused: the spreadsheet is larger than 10 MB.',
+  spreadsheet_unpacked_too_large: 'Refused: the workbook unpacks to more than the server reads (128 MB); export the sheet as .csv or split the file.',
+  spreadsheet_invalid: 'Refused: the file could not be read as a spreadsheet; it may be damaged.',
+  sheet_not_found: 'Refused: the workbook has no sheet by that name or number.',
 };
 
 /** Largest upload sent in one request (Graph's simple upload takes more; we keep it small). */
@@ -179,22 +196,51 @@ export interface SearchMailInput {
   receivedBefore?: string;
   top?: number;
   skip?: number;
+  hasAttachments?: boolean;
+  attachmentType?: string;
 }
+
+/** The kinds of attachment search_mail can keep to, by file extension. */
+export const ATTACHMENT_TYPES: Readonly<Record<string, readonly string[]>> = {
+  spreadsheet: ['xlsx', 'xlsm', 'xltx', 'xltm', 'xls', 'xlsb', 'csv', 'tsv', 'ods'],
+  xlsx: ['xlsx', 'xlsm'],
+  csv: ['csv', 'tsv'],
+  pdf: ['pdf'],
+  word: ['docx', 'doc'],
+  image: ['png', 'jpg', 'jpeg', 'gif', 'heic', 'webp', 'tif', 'tiff', 'bmp'],
+};
+
+/** The fields of an attachment listed without its content. */
+const ATTACHMENT_LIST_FIELDS = 'id,name,contentType,size,isInline';
+
+/** How many messages' attachments are listed at once. */
+const ATTACHMENT_LOOKUPS_AT_ONCE = 4;
 
 /**
  * Messages in the person's mailbox, newest first: by a search (KQL in `$search`, with sender and dates added to it)
- * or by a filter on sender, dates and unread. Graph does not take `$search` with `$filter`, so `unreadOnly` with a
- * query is refused.
+ * or by a filter on sender, dates, unread and attachments. Graph does not take `$search` with `$filter`, so
+ * `unreadOnly` with a query is refused. With `attachmentType`, each message found that has attachments has them
+ * listed (names, types and sizes, never content), and only the messages with an attachment of that kind are kept,
+ * each with those attachments.
  */
 export async function searchMail(client: GraphClient, input: SearchMailInput) {
   const path = input.folder ? `/me/mailFolders/${id(input.folder, 'folder')}/messages` : '/me/messages';
   const query: Record<string, GraphQueryValue> = { $select: MESSAGE_LIST_FIELDS, $top: input.top ?? 25 };
+  const extensions = input.attachmentType === undefined ? undefined : ATTACHMENT_TYPES[input.attachmentType];
+  if (input.attachmentType !== undefined && (!extensions || !Object.prototype.hasOwnProperty.call(ATTACHMENT_TYPES, input.attachmentType))) {
+    throw new RefusedError('invalid_value');
+  }
+  // An attachment of a kind cannot be asked for together with no attachments.
+  if (extensions !== undefined && input.hasAttachments === false) throw new RefusedError('invalid_value');
+  const withAttachments = input.hasAttachments === true || extensions !== undefined;
   if (input.query !== undefined) {
     if (input.unreadOnly) throw new RefusedError('query_with_unread');
     const parts = [input.query.replace(/"/g, ' ')];
     if (input.from) parts.push(`from:${input.from.replace(/[\s"]/g, '')}`);
     if (input.receivedAfter) parts.push(`received>=${isoDate(input.receivedAfter).slice(0, 10)}`);
     if (input.receivedBefore) parts.push(`received<=${isoDate(input.receivedBefore).slice(0, 10)}`);
+    if (withAttachments) parts.push('hasattachment:true');
+    else if (input.hasAttachments === false) parts.push('hasattachment:false');
     query.$search = `"${parts.join(' ')}"`;
   } else {
     // A property in $orderby must also be first in $filter, or Graph refuses the filter as inefficient.
@@ -202,11 +248,52 @@ export async function searchMail(client: GraphClient, input: SearchMailInput) {
     if (input.receivedBefore) filter.push(`receivedDateTime le ${isoDate(input.receivedBefore)}`);
     if (input.from) filter.push(`from/emailAddress/address eq ${odataString(input.from)}`);
     if (input.unreadOnly) filter.push('isRead eq false');
+    if (withAttachments) filter.push('hasAttachments eq true');
+    else if (input.hasAttachments === false) filter.push('hasAttachments eq false');
     query.$filter = filter.join(' and ');
     query.$orderby = 'receivedDateTime desc';
     if (input.skip) query.$skip = input.skip;
   }
-  return (await client.get(path, query)).data;
+  const data = (await client.get<{ value?: Array<Record<string, unknown>> }>(path, query)).data;
+  if (!extensions) return data;
+  const messages = Array.isArray(data?.value) ? data.value : [];
+  // In the order Graph answered (newest first).
+  const kept: Array<Record<string, unknown> | undefined> = new Array(messages.length);
+  await eachAtOnce(messages, ATTACHMENT_LOOKUPS_AT_ONCE, async (message, index) => {
+    if (message.hasAttachments !== true || typeof message.id !== 'string') return;
+    const attachments = await listAttachmentsOf(client, message.id);
+    const matching = attachments.filter(attachment => !attachment.isInline && extensions.includes(extensionOf(String(attachment.name ?? ''))));
+    if (matching.length) kept[index] = { ...message, attachments: matching };
+  });
+  return { value: kept.filter(message => message !== undefined), messagesSearched: messages.length };
+}
+
+/** A message's attachments without their content. */
+export async function listAttachmentsOf(client: GraphClient, messageId: string): Promise<Array<Record<string, unknown>>> {
+  const data = (await client.get<{ value?: Array<Record<string, unknown>> }>(`/me/messages/${id(messageId, 'messageId')}/attachments`, {
+    $select: ATTACHMENT_LIST_FIELDS,
+  })).data;
+  return Array.isArray(data?.value) ? data.value : [];
+}
+
+/** Runs `work` for every item, at most `atOnce` at a time; the first failure is thrown once all have settled. */
+export async function eachAtOnce<T>(items: readonly T[], atOnce: number, work: (item: T, index: number) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const lane = async () => {
+    // After a failure no new work starts: a throttled or refused access would fail the same way.
+    while (next < items.length && failure === undefined) {
+      const index = next;
+      next += 1;
+      try {
+        await work(items[index]!, index);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, lane));
+  if (failure) throw failure.error;
 }
 
 /** One message, the body as text unless html is asked for. */
@@ -253,8 +340,16 @@ export async function getAttachmentText(client: GraphClient, messageId: string, 
   const contentType = typeof attachment?.contentType === 'string' ? attachment.contentType : '';
   const size = typeof attachment?.size === 'number' ? attachment.size : Number.POSITIVE_INFINITY;
   const bytes = typeof attachment?.contentBytes === 'string' ? attachment.contentBytes : undefined;
+  if (spreadsheetForTextTool(name, size)) throw new RefusedError('use_read_spreadsheet');
   if (bytes === undefined || size > MAX_TEXT_BYTES || !isText(name, contentType)) throw new RefusedError('not_text');
   return { id: attachment.id ?? attachmentId, name, contentType, size, text: Buffer.from(bytes, 'base64').toString('utf8') };
+}
+
+/** A workbook, or a CSV file too large to read as text: read_spreadsheet reads it instead of the text tools. */
+function spreadsheetForTextTool(name: string, size: number): boolean {
+  const extension = extensionOf(name);
+  if (extension === 'csv' || extension === 'tsv') return size > MAX_TEXT_BYTES;
+  return isSpreadsheetName(name);
 }
 
 function isText(name: string, contentType: string): boolean {
@@ -715,6 +810,7 @@ export async function readFileText(client: GraphClient, driveId: string | undefi
   const file = item?.file as { mimeType?: unknown } | undefined;
   const mimeType = typeof file?.mimeType === 'string' ? file.mimeType : '';
   const size = typeof item?.size === 'number' ? item.size : Number.POSITIVE_INFINITY;
+  if (file && spreadsheetForTextTool(name, size)) throw new RefusedError('use_read_spreadsheet');
   if (!file || size > MAX_TEXT_BYTES || !isText(name, mimeType)) throw new RefusedError('not_text');
   const location = await client.redirectLocation(`${itemPath}/content`);
   const bytes = await client.downloadPreauthenticated(location, MAX_TEXT_BYTES);

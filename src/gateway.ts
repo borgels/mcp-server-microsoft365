@@ -41,6 +41,7 @@ import {
 import { pathSegment } from './graph/path.js';
 import * as personal from './graph/personal.js';
 import { RefusedError } from './graph/personal.js';
+import * as spreadsheets from './graph/spreadsheets.js';
 import { ProtectedTargetError, protectionPolicyFromEnv, type ProtectionPolicy } from './graph/protection.js';
 import { PERSONAL_TOOL_NAMES, personalTools } from './personal-tools.js';
 
@@ -1112,6 +1113,15 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
     isOnlineMeeting: b('isOnlineMeeting'),
     showAs: s('showAs'),
   });
+  const collectOptions = (): spreadsheets.CollectOptions => ({
+    sheet: s('sheet'),
+    allSheets: b('allSheets'),
+    headerRow: n('headerRow'),
+    maxFiles: n('maxFiles'),
+    maxRows: n('maxRows'),
+    delimiter: rawString(input.delimiter),
+    decimalSeparator: s('decimalSeparator'),
+  });
   switch (toolName) {
     case 'get_my_profile':
       return jsonResult('Fetched profile.', await personal.getMyProfile(client));
@@ -1125,10 +1135,48 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
           unreadOnly: b('unreadOnly'),
           receivedAfter: s('receivedAfter'),
           receivedBefore: s('receivedBefore'),
+          hasAttachments: b('hasAttachments'),
+          attachmentType: s('attachmentType'),
           top: n('top'),
           skip: n('skip'),
         }),
       );
+    case 'read_spreadsheet': {
+      const sheet = await spreadsheets.readSpreadsheet(client, {
+        itemId: s('itemId'),
+        driveId: s('driveId'),
+        messageId: s('messageId'),
+        attachmentId: s('attachmentId'),
+        sheet: s('sheet'),
+        range: s('range'),
+        headerRow: n('headerRow'),
+        offset: n('offset'),
+        limit: n('limit'),
+        delimiter: rawString(input.delimiter),
+        decimalSeparator: s('decimalSeparator'),
+      });
+      return jsonResult(`Read ${sheet.rows.length} of ${sheet.totalRows} rows from sheet ${sheet.sheet}.`, sheet);
+    }
+    case 'collect_spreadsheet_attachments': {
+      const collected = await spreadsheets.collectSpreadsheetAttachments(client, {
+        receivedAfter: req('receivedAfter'),
+        receivedBefore: s('receivedBefore'),
+        from: s('from'),
+        folder: s('folder'),
+        ...collectOptions(),
+      });
+      return jsonResult(collectSummary(collected), collected);
+    }
+    case 'collect_spreadsheets_in_folder': {
+      const collected = await spreadsheets.collectSpreadsheetsInFolder(client, {
+        driveId: s('driveId'),
+        itemId: s('itemId'),
+        modifiedAfter: s('modifiedAfter'),
+        modifiedBefore: s('modifiedBefore'),
+        ...collectOptions(),
+      });
+      return jsonResult(collectSummary(collected), collected);
+    }
     case 'get_message':
       return jsonResult('Fetched message.', await personal.getMessage(client, req('messageId'), s('bodyType')));
     case 'get_conversation':
@@ -1298,6 +1346,12 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
     default:
       return errorResult(`Unsupported Microsoft 365 gateway tool: ${toolName}`);
   }
+}
+
+/** The short text of a collecting call's answer: how much was read, and the limit it reached. */
+function collectSummary(collected: { rows: unknown[]; filesRead: number; filesNotRead: number; truncated?: string }): string {
+  const limit = collected.truncated ? ` Stopped at the ${collected.truncated.replace('_', ' ')}; narrow the period or folder, or raise maxFiles or maxRows.` : '';
+  return `Read ${collected.rows.length} rows from ${collected.filesRead} files; ${collected.filesNotRead} not read.${limit}`;
 }
 
 function readQuery(input: GatewayJsonObject): Record<string, GraphQueryValue> {
