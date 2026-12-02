@@ -179,7 +179,7 @@ export const NOT_READ_TEXT: Readonly<Record<NotReadReason, string>> = {
   unpacked_too_large: 'unpacks to more than the server reads',
   invalid_file: 'could not be read; it may be damaged',
   sheet_not_found: 'has no sheet by the name asked for',
-  limit_reached: 'not read: the call reached its limit; ask again for the rest',
+  limit_reached: 'not read: the call reached its limit; narrow the period or folder, or raise maxFiles or maxRows',
   download_failed: 'could not be fetched from Microsoft 365',
 };
 
@@ -264,16 +264,21 @@ async function collect(candidates: readonly Candidate[], sourceColumns: readonly
       } else throw error;
       continue;
     }
-    filesRead += 1;
     const picked = options.allSheets
       ? workbook.sheets.filter(info => !info.hidden).map(info => info.index)
       : [sheetRef(options.sheet, workbook.sheets)];
+    let anySheetRead = false;
     for (const ref of picked) {
       let sheetName = '';
       let rowsRead = 0;
       try {
         const remainingRows = maxRows - gathered.length;
-        const page = workbook.read(ref, { headerRow: options.headerRow, limit: remainingRows });
+        const page = workbook.read(ref, {
+          headerRow: options.headerRow,
+          limit: remainingRows,
+          maxCells: Math.max(1, MAX_COLLECT_CELLS - cells),
+        });
+        anySheetRead = true;
         sheetName = page.sheet;
         const map = page.columns.map(name => {
           let at = columnIndex.get(name);
@@ -298,14 +303,17 @@ async function collect(candidates: readonly Candidate[], sourceColumns: readonly
           gathered.push({ source: [...candidate.sourceValues, sheetName], values });
           rowsRead += 1;
         }
-        if (!truncated && page.nextOffset !== null) truncated = 'row_limit';
+        if (!truncated && page.nextOffset !== null) truncated = page.truncated === 'cell_limit' ? 'cell_limit' : 'row_limit';
         files.push({ ...candidate.describe, status: 'read', sheet: sheetName, rows: rowsRead, totalRows: page.totalRows });
       } catch (error) {
-        if (error instanceof SpreadsheetError) notRead(candidate, error.code);
-        else throw error;
+        // A workbook in which no sheet could be read is listed once, as not read; it does not count as read.
+        if (!(error instanceof SpreadsheetError)) throw error;
+        if (!options.allSheets) notRead(candidate, error.code);
       }
       if (truncated) break;
     }
+    if (anySheetRead) filesRead += 1;
+    else if (options.allSheets) notRead(candidate, 'sheet_not_found');
   }
 
   const width = dataColumns.length;
@@ -366,7 +374,9 @@ export async function collectSpreadsheetAttachments(client: GraphClient, input: 
     })).data;
     const value = Array.isArray(page?.value) ? page.value : [];
     messages.push(...value);
-    if (value.length < MESSAGE_PAGE) break;
+    // Graph gives a next page's address only when there are more messages.
+    const more = typeof page?.['@odata.nextLink'] === 'string';
+    if (value.length < MESSAGE_PAGE || !more) break;
     if (skip + MESSAGE_PAGE >= MAX_COLLECT_MESSAGES) moreMessages = true;
   }
 
@@ -426,7 +436,8 @@ export async function collectSpreadsheetsInFolder(client: GraphClient, input: Co
   const items: Array<Record<string, unknown>> = [];
   let moreItems = false;
   let skipToken: string | undefined;
-  for (;;) {
+  // A fixed number of pages, even if Graph kept giving a next page.
+  for (let pages = 1; ; pages += 1) {
     const page = (await client.get<{ value?: Array<Record<string, unknown>>; '@odata.nextLink'?: unknown }>(`${base}/${folder}/children`, {
       $select: 'id,name,size,file,lastModifiedDateTime',
       $top: 200,
@@ -436,7 +447,7 @@ export async function collectSpreadsheetsInFolder(client: GraphClient, input: Co
     const next = typeof page?.['@odata.nextLink'] === 'string' ? page['@odata.nextLink'] : undefined;
     skipToken = next ? (new URL(next).searchParams.get('$skiptoken') ?? undefined) : undefined;
     if (!skipToken) break;
-    if (items.length >= MAX_FOLDER_ITEMS) {
+    if (items.length >= MAX_FOLDER_ITEMS || pages >= MAX_FOLDER_ITEMS / 200) {
       moreItems = true;
       break;
     }

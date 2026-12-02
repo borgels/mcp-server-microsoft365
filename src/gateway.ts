@@ -1350,7 +1350,7 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
 
 /** The short text of a collecting call's answer: how much was read, and the limit it reached. */
 function collectSummary(collected: { rows: unknown[]; filesRead: number; filesNotRead: number; truncated?: string }): string {
-  const limit = collected.truncated ? ` Stopped at the ${collected.truncated.replace('_', ' ')}; ask again for the rest.` : '';
+  const limit = collected.truncated ? ` Stopped at the ${collected.truncated.replace('_', ' ')}; narrow the period or folder, or raise maxFiles or maxRows.` : '';
   return `Read ${collected.rows.length} rows from ${collected.filesRead} files; ${collected.filesNotRead} not read.${limit}`;
 }
 

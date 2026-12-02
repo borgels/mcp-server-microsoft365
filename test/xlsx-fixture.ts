@@ -74,7 +74,7 @@ export interface SheetSpec {
 /** A workbook with the sheets, shared strings and styles given (cell style 1 is a date, 2 a custom date format). */
 export function workbook(sheets: readonly SheetSpec[], options: { sharedStrings?: string[]; date1904?: boolean; extraParts?: ZipPart[] } = {}): Buffer {
   const strings = options.sharedStrings ?? [];
-  const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const parts: ZipPart[] = [
     {
       name: '[Content_Types].xml',

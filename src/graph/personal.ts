@@ -230,6 +230,8 @@ export async function searchMail(client: GraphClient, input: SearchMailInput) {
   if (input.attachmentType !== undefined && (!extensions || !Object.prototype.hasOwnProperty.call(ATTACHMENT_TYPES, input.attachmentType))) {
     throw new RefusedError('invalid_value');
   }
+  // An attachment of a kind cannot be asked for together with no attachments.
+  if (extensions !== undefined && input.hasAttachments === false) throw new RefusedError('invalid_value');
   const withAttachments = input.hasAttachments === true || extensions !== undefined;
   if (input.query !== undefined) {
     if (input.unreadOnly) throw new RefusedError('query_with_unread');
@@ -279,7 +281,8 @@ export async function eachAtOnce<T>(items: readonly T[], atOnce: number, work: (
   let next = 0;
   let failure: { error: unknown } | undefined;
   const lane = async () => {
-    while (next < items.length) {
+    // After a failure no new work starts: a throttled or refused access would fail the same way.
+    while (next < items.length && failure === undefined) {
       const index = next;
       next += 1;
       try {

@@ -183,6 +183,23 @@ describe('what is refused', () => {
     expect(failure(() => openSpreadsheet(broken, 'x.xlsx'))).toBe('invalid_file');
   });
 
+  it('reads attributes in linear time, and refuses a tag over 64 KB, so a tiny file cannot hang the server', () => {
+    const rels = '<Relationships><Relationship Id="r1" Type="x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>';
+    const bookWith = (sheetTag: string) =>
+      zip([
+        { name: 'xl/workbook.xml', content: `<workbook><sheets>${sheetTag}</sheets></workbook>` },
+        { name: 'xl/_rels/workbook.xml.rels', content: rels },
+        { name: 'xl/worksheets/sheet1.xml', content: '<worksheet><sheetData/></worksheet>' },
+      ]);
+    // A long run with no whitespace or "=" made a backtracking pattern take time by the square of its length.
+    const run = 'x'.repeat(30_000);
+    const started = Date.now();
+    const book = openSpreadsheet(bookWith(`<sheet ${run} name="Ark" ${run}="1" r:id="r1"/>`), 'x.xlsx');
+    expect(book.sheets[0]!.name).toBe('Ark');
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(failure(() => openSpreadsheet(bookWith(`<sheet name="A" ${'x'.repeat(70_000)}/>`), 'x.xlsx'))).toBe('invalid_file');
+  });
+
   it('a DOCTYPE in a part (no entity is ever expanded)', () => {
     expect(openSpreadsheet(workbook([{ name: 'A', sheetData: '' }]), 'x.xlsx').read(undefined).rows).toEqual([]);
     const withDoctype = zip([

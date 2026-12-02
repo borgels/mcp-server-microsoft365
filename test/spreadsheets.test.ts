@@ -157,7 +157,7 @@ describe('read_spreadsheet', () => {
     expect(sheet.rows).toHaveLength(2);
     expect(sheet.nextOffset).toBe(2);
     expect(sheet.truncated).toBe('row_limit');
-    const download = requests.find(req => new URL(req.url).hostname.endsWith('sharepoint.com'))!;
+    const download = requests.find(req => new URL(req.url).hostname === 'example-my.sharepoint.com')!;
     expect(download.headers.get('authorization')).toBeNull();
     const rest = structured(await gateway.callTool('read_spreadsheet', { driveId: 'd-1', itemId: 'i-1', offset: 2 }));
     expect(rest.rows).toEqual([['Kæde Nord', 'Te & kage <special>', 7, 1000, '2026-11-18']]);
@@ -222,6 +222,7 @@ describe('search_mail with attachments', () => {
     await gateway.callTool('search_mail', { query: 'salg', hasAttachments: true });
     expect(new URL(graphRequests()[0]!.url).searchParams.get('$search')).toBe('"salg hasattachment:true"');
     expect((await gateway.callTool('search_mail', { attachmentType: 'constructor' })).content[0]!.text).toBe(REFUSAL_TEXT.invalid_value);
+    expect((await gateway.callTool('search_mail', { attachmentType: 'xlsx', hasAttachments: false })).content[0]!.text).toBe(REFUSAL_TEXT.invalid_value);
   });
 });
 
@@ -319,6 +320,6 @@ describe('collect_spreadsheets_in_folder', () => {
     expect(out.spreadsheetsFound).toBe(2);
     expect(requests.some(req => new URL(req.url).pathname.includes('sub-1'))).toBe(false);
     expectListed('collect_spreadsheets_in_folder', requests.filter(req => new URL(req.url).origin === 'https://graph.microsoft.com'));
-    for (const req of requests.filter(req => new URL(req.url).hostname.endsWith('sharepoint.com'))) expect(req.headers.get('authorization')).toBeNull();
+    for (const req of requests.filter(req => new URL(req.url).hostname === 'example-my.sharepoint.com')) expect(req.headers.get('authorization')).toBeNull();
   });
 });

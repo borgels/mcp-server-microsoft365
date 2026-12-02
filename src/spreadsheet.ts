@@ -432,7 +432,7 @@ function scanXml(xml: string, onTag: (tag: Tag) => void, onText: (text: string) 
         break;
       }
     }
-    if (end >= length) throw new SpreadsheetError('invalid_file');
+    if (end >= length || end - lt > MAX_TAG_CHARS) throw new SpreadsheetError('invalid_file');
     const inner = xml.slice(lt + 1, end);
     at = end + 1;
     if (inner.startsWith('?') || inner.startsWith('!')) continue;
@@ -455,16 +455,45 @@ function escapeText(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 }
 
-/** An attribute's value by its local name (a prefix such as r: is ignored), decoded; undefined when absent. */
+/** True for XML whitespace. */
+function isSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/**
+ * An attribute's value by its local name (a prefix such as r: is ignored), decoded; undefined when absent. A single
+ * forward pass over the tag (no regular expression that could backtrack): every step moves on, so the time is linear
+ * in the tag's length, whatever it holds.
+ */
 function attribute(attributes: string, name: string): string | undefined {
-  const pattern = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  for (let match = pattern.exec(attributes); match; match = pattern.exec(attributes)) {
-    const key = match[1]!;
+  const length = attributes.length;
+  let at = 0;
+  while (at < length) {
+    while (at < length && isSpace(attributes.charCodeAt(at))) at += 1;
+    const start = at;
+    while (at < length && !isSpace(attributes.charCodeAt(at)) && attributes.charCodeAt(at) !== 61 /* = */) at += 1;
+    const key = attributes.slice(start, at);
+    while (at < length && isSpace(attributes.charCodeAt(at))) at += 1;
+    if (attributes.charCodeAt(at) !== 61) {
+      // A name without a value, or a stray character: step past it.
+      if (at === start) at += 1;
+      continue;
+    }
+    at += 1;
+    while (at < length && isSpace(attributes.charCodeAt(at))) at += 1;
+    const quote = attributes[at];
+    if (quote !== '"' && quote !== "'") return undefined;
+    const end = attributes.indexOf(quote, at + 1);
+    if (end < 0) return undefined;
     const local = key.includes(':') ? key.slice(key.indexOf(':') + 1) : key;
-    if (local === name) return decodeEntities(match[2] ?? match[3] ?? '');
+    if (local === name) return decodeEntities(attributes.slice(at + 1, end));
+    at = end + 1;
   }
   return undefined;
 }
+
+/** Longest tag read (name and attributes); real workbooks stay far below. */
+const MAX_TAG_CHARS = 64 * 1024;
 
 const NAMED: Readonly<Record<string, string>> = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 
