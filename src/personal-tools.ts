@@ -12,6 +12,8 @@
 import { MAX_BATCH_ITEMS } from './batch.js';
 import type { GatewayJsonObject, GatewayToolDefinition, GatewayUpstreamOperation } from './gateway.js';
 import { batchInputSchema } from './graph/batches.js';
+import { MAX_COLLECT_FILES, MAX_COLLECT_MESSAGES, MAX_COLLECT_ROWS } from './graph/spreadsheets.js';
+import { MAX_ROWS_PER_CALL, MAX_SPREADSHEET_BYTES } from './spreadsheet.js';
 
 /** A delegated Microsoft Graph permission a personal tool needs. */
 export type DelegatedPermission =
@@ -102,6 +104,17 @@ const content = {
   contentType: str('The content type, e.g. "text/csv". Default text/plain for text, else application/octet-stream.'),
 } satisfies Record<string, GatewayJsonObject>;
 
+/** The fields every collecting tool takes: which sheet, the header row, the limits, and how to read CSV. */
+const collectFields = {
+  sheet: str('The sheet to read in each workbook, by name. Default: the first visible sheet.'),
+  allSheets: { type: 'boolean', description: 'Read every visible sheet of each workbook.' },
+  headerRow: { type: 'number', minimum: 0, maximum: 1000, description: 'The row with the column names in each sheet. Default 1; 0 for none.' },
+  maxFiles: { type: 'number', minimum: 1, maximum: MAX_COLLECT_FILES, description: 'Most files to read. Default 30.' },
+  maxRows: { type: 'number', minimum: 1, maximum: MAX_COLLECT_ROWS, description: 'Most rows to return in all. Default 5000.' },
+  delimiter: { type: 'string', enum: [',', ';', 'tab', '|'], description: 'CSV only: the delimiter. Default: found from each file.' },
+  decimalSeparator: { type: 'string', enum: [',', '.'], description: 'CSV only: the decimal separator. Default: found from each file.' },
+} satisfies Record<string, GatewayJsonObject>;
+
 const GET = (path: string): GatewayUpstreamOperation => ({ method: 'GET', path });
 const POST = (path: string): GatewayUpstreamOperation => ({ method: 'POST', path });
 const PATCH = (path: string): GatewayUpstreamOperation => ({ method: 'PATCH', path });
@@ -131,7 +144,7 @@ const singlePersonalTools: readonly PersonalTool[] = [
     name: 'search_mail',
     title: 'Search my mail',
     description:
-      "Find messages in the person's own mailbox, newest first: by words (query), sender, dates or unread. Only the person's own mail and mailboxes they have been given access to.",
+      "Find messages in the person's own mailbox, newest first: by words (query), sender, dates, unread or attachments. With attachmentType, only messages with an attachment of that kind are kept, each with those attachments listed (name, type, size). Only the person's own mail and mailboxes they have been given access to.",
     riskLevel: 'read',
     enabledByDefault: true,
     inputSchema: object({
@@ -141,10 +154,16 @@ const singlePersonalTools: readonly PersonalTool[] = [
       unreadOnly: { type: 'boolean' },
       receivedAfter: dateTime('Received on or after'),
       receivedBefore: dateTime('Received on or before'),
+      hasAttachments: { type: 'boolean', description: 'Only messages with (true) or without (false) attachments.' },
+      attachmentType: {
+        type: 'string',
+        enum: ['spreadsheet', 'xlsx', 'csv', 'pdf', 'word', 'image'],
+        description: 'Only messages with an attachment of this kind (spreadsheet: Excel or CSV), of the messages found (top).',
+      },
       top: top(50),
       skip: { type: 'number', minimum: 0, maximum: 1000, description: 'Skip this many (not with query).' },
     }),
-    upstream: [GET('/me/messages'), GET('/me/mailFolders/{folder}/messages')],
+    upstream: [GET('/me/messages'), GET('/me/mailFolders/{folder}/messages'), GET('/me/messages/{message}/attachments')],
     permissions: ['Mail.Read'],
   },
   {
@@ -190,7 +209,8 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'get_attachment_text',
     title: 'Read an attachment as text',
-    description: 'The text of an attachment that is a text file (txt, csv, json, html and similar) of at most 1 MB.',
+    description:
+      'The text of an attachment that is a text file (txt, csv, json, html and similar) of at most 1 MB. For Excel files and larger CSV files use read_spreadsheet.',
     riskLevel: 'read',
     enabledByDefault: true,
     inputSchema: object({ messageId, attachmentId: str('The attachment id (from list_attachments).') }, ['messageId', 'attachmentId']),
@@ -544,7 +564,8 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'read_file_text',
     title: 'Read a text file',
-    description: 'The text of a text file (txt, csv, md, json, html and similar) of at most 1 MB.',
+    description:
+      'The text of a text file (txt, csv, md, json, html and similar) of at most 1 MB. For Excel files and larger CSV files use read_spreadsheet.',
     riskLevel: 'read',
     enabledByDefault: true,
     inputSchema: object({ driveId, itemId }, ['itemId']),
@@ -575,6 +596,82 @@ const singlePersonalTools: readonly PersonalTool[] = [
     inputSchema: object({ siteId: str('The site id (from search_sites).') }, ['siteId']),
     upstream: [GET('/sites/{site}/drives')],
     permissions: ['Sites.Read.All'],
+  },
+  // ---------------------------------------------------------------------------------------------- spreadsheets
+  {
+    name: 'read_spreadsheet',
+    title: 'Read a spreadsheet',
+    description: `An Excel workbook (.xlsx, .xlsm) or a CSV file (.csv, .tsv; comma, semicolon or tab, and Danish numbers such as 1.000,50) from OneDrive or SharePoint (itemId) or a mail attachment (messageId and attachmentId), read in memory and not kept. The answer lists the sheets and gives the rows of one sheet or area as a table, with column names from the header row; formulas give the value Excel saved, dates come as ISO dates. At most ${MAX_SPREADSHEET_BYTES / 1024 / 1024} MB, and up to ${MAX_ROWS_PER_CALL} rows per call: ask again with nextOffset for the rest.`,
+    riskLevel: 'read',
+    enabledByDefault: true,
+    inputSchema: object({
+      itemId: str('A file id (from search_files or list_folder), for a file in OneDrive or SharePoint.'),
+      driveId,
+      messageId: str('The message id (from search_mail), for an attachment.'),
+      attachmentId: str('The attachment id (from list_attachments or search_mail with attachmentType).'),
+      sheet: str('The sheet, by name or number ("2"). Default: the first visible sheet.'),
+      range: str('Only this area, in A1 notation, e.g. "A1:F200", "B:D" or "5:900".'),
+      headerRow: { type: 'number', minimum: 0, maximum: 1_048_576, description: 'The row with the column names. Default: the first row of the sheet or area; 0 for none (columns are named A, B, C).' },
+      offset: { type: 'number', minimum: 0, maximum: 1_048_576, description: 'Data rows to skip (nextOffset of the previous answer).' },
+      limit: { type: 'number', minimum: 1, maximum: MAX_ROWS_PER_CALL, description: 'Most rows to return. Default 1000.' },
+      delimiter: { type: 'string', enum: [',', ';', 'tab', '|'], description: 'CSV only: the delimiter. Default: found from the file.' },
+      decimalSeparator: { type: 'string', enum: [',', '.'], description: 'CSV only: the decimal separator. Default: found from the file.' },
+    }),
+    upstream: [
+      GET('/me/drive/items/{item}'),
+      GET('/me/drive/items/{item}/content'),
+      GET('/drives/{drive}/items/{item}'),
+      GET('/drives/{drive}/items/{item}/content'),
+      GET('/me/messages/{message}/attachments/{attachment}'),
+    ],
+    permissions: ['Files.Read.All', 'Mail.Read'],
+  },
+  {
+    name: 'collect_spreadsheet_attachments',
+    title: 'Collect spreadsheets from mail',
+    description: `The rows of every spreadsheet (.xlsx, .xlsm, .csv, .tsv) attached to the person's mail in a period, in one table, e.g. to add up the sales figures partners sent in November and see who has not sent theirs. Each row starts with sender, received, fileName and sheet; then the files' own columns, joined by name. Also lists every file and whether it was read, or why not. Read in memory, never kept. At most ${MAX_COLLECT_FILES} files and ${MAX_COLLECT_ROWS} rows per call, of the newest ${MAX_COLLECT_MESSAGES} messages with attachments; truncated says which limit was reached.`,
+    riskLevel: 'read',
+    enabledByDefault: true,
+    inputSchema: object(
+      {
+        receivedAfter: dateTime('Received on or after'),
+        receivedBefore: dateTime('Received on or before'),
+        from: str("Only mail from this sender's e-mail address."),
+        folder: str('A mail folder id or a well-known name such as "inbox". Default: all mail.'),
+        ...collectFields,
+      },
+      ['receivedAfter'],
+    ),
+    upstream: [
+      GET('/me/messages'),
+      GET('/me/mailFolders/{folder}/messages'),
+      GET('/me/messages/{message}/attachments'),
+      GET('/me/messages/{message}/attachments/{attachment}'),
+    ],
+    permissions: ['Mail.Read'],
+  },
+  {
+    name: 'collect_spreadsheets_in_folder',
+    title: 'Collect spreadsheets in a folder',
+    description: `The rows of every spreadsheet (.xlsx, .xlsm, .csv, .tsv) in one OneDrive or SharePoint folder, in one table, e.g. to total the files in a monthly folder per chain and product. Each row starts with fileName, modified and sheet; then the files' own columns, joined by name. Subfolders are not read. Also lists every file and whether it was read, or why not. Read in memory, never kept. At most ${MAX_COLLECT_FILES} files and ${MAX_COLLECT_ROWS} rows per call; truncated says which limit was reached.`,
+    riskLevel: 'read',
+    enabledByDefault: true,
+    inputSchema: object({
+      driveId,
+      itemId: str('The folder id (from search_files or list_folder). Leave out for the top of the drive.'),
+      modifiedAfter: dateTime('Only files changed on or after'),
+      modifiedBefore: dateTime('Only files changed on or before'),
+      ...collectFields,
+    }),
+    upstream: [
+      GET('/me/drive/root/children'),
+      GET('/me/drive/items/{item}/children'),
+      GET('/drives/{drive}/root/children'),
+      GET('/drives/{drive}/items/{item}/children'),
+      GET('/me/drive/items/{item}/content'),
+      GET('/drives/{drive}/items/{item}/content'),
+    ],
+    permissions: ['Files.Read.All'],
   },
   // ---------------------------------------------------------------------------------------------- file changes
   {
