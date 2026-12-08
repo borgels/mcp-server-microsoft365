@@ -1,0 +1,142 @@
+# Embedding (`./gateway`)
+
+## Gateway export
+
+The `./gateway` subpath exports a tool contract for embedding in another host:
+
+```ts
+import { createMicrosoft365Gateway, microsoft365GatewayTools } from 'mcp-server-microsoft365/gateway';
+
+const gateway = createMicrosoft365Gateway({ tenantId, clientId, clientSecret });
+const result = await gateway.callTool('list_subscribed_skus');
+```
+
+`microsoft365GatewayTools` lists the same tool surface as the MCP server, with
+`riskLevel` and `enabledByDefault` so the host can gate writes. Read tools are
+`enabledByDefault: true`; every write tool is `enabledByDefault: false`.
+
+### Host mode (several tenants in one process)
+
+```ts
+import { createMicrosoft365Gateway, microsoft365ToolCatalog } from 'mcp-server-microsoft365/gateway';
+
+// One instance per call, with an access token the host has just fetched for the tenant
+// (client credentials with its own certificate, scope https://graph.microsoft.com/.default).
+const gateway = createMicrosoft365Gateway({
+  accessToken: await tokens.accessToken(tenantId),
+  policy: { enableWrites: false },
+});
+const users = await gateway.callTool('list_users', { top: 50 });
+```
+
+- **`policy` turns on host mode.** The instance reads no `MS_*` variable, not
+  even for the protection policy, which then refuses everything it guards
+  unless `protection` says otherwise. Writes are refused unless
+  `policy.enableWrites` is true; `policy.disabledTools` (gateway tool names)
+  are left out of `tools` and refused.
+- **`accessToken` is required.** The host is the token provider: it fetches
+  and renews the token, and creates an instance per call. The instance sends
+  it to `https://graph.microsoft.com/v1.0` only; any other `baseUrl` is
+  refused when the instance is created.
+- **Input is checked before any request** against the tool's schema (known
+  fields, types, minimum and maximum, required fields). The error is a fixed
+  text that repeats nothing of the input.
+- **Errors carry only the Graph HTTP status**, never Graph's text, and a
+  result that holds the token is withheld. An error result from Graph (an
+  HTTP error or a redirect, which is not followed) also has
+  `failure: { httpStatus, requestId? }`: the status, and Graph's request id
+  (`request-id`, then the other `REQUEST_ID_HEADERS` in `src/errors.ts`) only
+  when it is a hex id of 8 to 64 characters (one run of hex digits, or groups
+  of four or more joined by single hyphens, as in a UUID), does not hold the
+  shape of a personal number and shares no piece of the token, so a host can
+  count failures without reading their text. A refusal because a protection
+  lookup failed at Graph carries that failure's metadata too.
+- **Not offered with an app-only token:** `get_user_license_details`
+  (Microsoft Graph does not support application permissions for
+  `GET /users/{id}/licenseDetails`).
+- **`microsoft365ToolCatalog`** is a deeply frozen list of every tool with its
+  `upstream` Graph requests (method and path template, the protection
+  guard's lookups included), `broad` (false for all), `access`
+  (`application` or `delegated`) and, for a delegated tool, the delegated
+  `permissions` its requests need (the main one first; `move_message` also
+  needs `User.Read` to read the person's own addresses). A test holds it against the requests each tool
+  actually makes.
+
+### The person's own mail, calendar and files (delegated, host mode)
+
+With `policy.access: 'delegated'` the host gives one person's own access
+token (authorization code, then refresh, both done by the host), and the
+instance offers only the personal tools. Every one of them works on `/me`,
+a drive or SharePoint site the person reaches, or Microsoft Search; none
+takes a user or a mailbox, so Microsoft Graph decides whose data it is.
+
+```ts
+const gateway = createMicrosoft365Gateway({
+  accessToken: await tokens.personAccessToken(personId),
+  policy: { access: 'delegated', enableWrites: true },
+});
+const mail = await gateway.callTool('search_mail', { query: 'tilbud', top: 10 });
+```
+
+| Area | Read | Change |
+| --- | --- | --- |
+| Profile | `get_my_profile` | |
+| Mail | `search_mail`, `get_message`, `get_conversation`, `list_mail_folders`, `list_attachments`, `get_attachment_text`, `get_automatic_replies` | drafts: `create_draft`, `update_draft`, `create_reply_draft`, `create_forward_draft`, `delete_draft`; organising: `move_message`, `mark_message`, in batch `move_messages`, `mark_messages`; sending: `send_draft`, `send_mail`, `reply`, `forward`; `set_automatic_replies` |
+| Calendar | `list_calendars`, `list_events`, `get_event`, `get_schedule`, `find_meeting_times` | `create_event` (in batch `create_events`), `update_event`, `respond_to_event`, `cancel_event`, `delete_event` |
+| Files | `search_files`, `list_folder`, `get_file`, `read_file_text`, `search_sites`, `list_site_drives` | `upload_file`, `upload_file_version`, `create_folder`, `move_file` |
+| Spreadsheets | `read_spreadsheet`, `collect_spreadsheet_attachments`, `collect_spreadsheets_in_folder` | |
+
+Refused before anything is sent, with a fixed text (`REFUSAL_TEXT`):
+changing or deleting a message that is not a draft, deleting an event that
+has attendees or that the person does not organise (cancel or decline it
+instead), moving a message the person has sent (not a draft, sent by the
+person) to Deleted Items wherever it lies, moving anything into the
+recoverable items folders. Moving to Deleted Items needs the person's profile
+with an address, the message's `isDraft` and a sender address: when any of
+them is missing, or a lookup the checks need fails, nothing is moved. Uploads never replace an existing file of the
+same name (`upload_file_version` makes a new version instead, and the earlier
+ones stay in the version history). `read_file_text` and
+`get_attachment_text` read text files of at most 1 MB; a file's content is
+fetched at the short-lived download address Graph redirects to, which must
+be on `*.sharepoint.com`, without the access token.
+
+Spreadsheets (.xlsx, .xlsm, .csv, .tsv) are read in memory and never kept:
+`read_spreadsheet` gives the sheets and a page of rows of one sheet or area,
+with column names from the header row; `collect_spreadsheet_attachments`
+gathers the rows of every spreadsheet attached to the mail of a period, and
+`collect_spreadsheets_in_folder` those in one folder, in one table with
+where each row came from and a list of the files not read and why. Formulas
+give the value Excel saved and are never evaluated. Files over 10 MB are
+refused before they are fetched; every part of a workbook is unpacked with a
+hard output cap (64 MB a part, 128 MB a workbook) whatever the zip claims;
+a collecting call reads at most 100 files and returns at most 20,000 rows.
+Old .xls, .xlsb and password-protected workbooks are refused with their own
+reason. `search_mail` can keep to messages with attachments
+(`hasAttachments`) or with an attachment of one kind (`attachmentType`).
+
+Not tools, on purpose: inbox rules and forwarding settings, mailbox settings
+other than the automatic reply, permanent deletion of mail, deletion of sent
+mail, deletion of files and versions, sharing links and permissions, and
+members of sites, teams and groups.
+
+Delegated permissions for an app registration (`MICROSOFT365_DELEGATED_PERMISSIONS`,
+besides `openid`, `profile`, `email` and `offline_access`):
+
+| Permission | Tools |
+| --- | --- |
+| `User.Read` | `get_my_profile` |
+| `Mail.ReadWrite` | the mail reads (`Mail.Read`, also `read_spreadsheet` on an attachment and `collect_spreadsheet_attachments`), drafts, `move_message`, `mark_message` |
+| `Mail.Send` | `send_draft`, `send_mail`, `reply`, `forward` |
+| `MailboxSettings.ReadWrite` | `get_automatic_replies`, `set_automatic_replies` |
+| `Calendars.ReadWrite` | the calendar reads (`Calendars.Read`) and changes |
+| `Calendars.Read.Shared` | `find_meeting_times` |
+| `Files.ReadWrite.All` | the file reads (`Files.Read.All`) and changes, in OneDrive and SharePoint |
+| `Sites.Read.All` | `search_sites`, `list_site_drives` |
+
+Microsoft marks `Files.ReadWrite.All` and `Sites.Read.All` as not needing an
+administrator's consent, but the organisation's own consent policy can still
+require one (many organisations let users consent only to verified
+publishers, or to nothing); an administrator can consent for everyone once.
+Sign the person in at the customer's own tenant
+(`https://login.microsoftonline.com/{tenant-id}/oauth2/v2.0/authorize`), not
+at `common`.
