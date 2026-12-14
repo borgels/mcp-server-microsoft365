@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.10.0
+
+- A fixed answer form (MCP `outputSchema`) for two calendar reads, carried in
+  the gateway catalog (`outputSchema` on `GatewayToolDefinition` and
+  `GatewayToolCatalogEntry`, JSON Schema with an object root), so a host can
+  check the answer and show it as it is. Names and input are unchanged.
+  - `list_events`: the period (`period.from`, `period.to`), the zone the answer
+    is in (`timeZone`), and every event of the period, read page by page (100
+    a request, at most 1,000 events; `complete` is false when there are more,
+    or when an event had no readable time). `totals` count all of them:
+    `events`, `meetings` (not cancelled, not whole-day, with attendees),
+    `meetingMinutes` (inside the period), `allDay`, `cancelled` and
+    `notResponded`. `events` lists the first `top` (default 50), earliest
+    first, each with `start` and `end` as ISO 8601 with offset (a whole-day
+    event as dates), `minutes`, `isMeeting`, location, join link, organizer,
+    attendees and their answers, and Graph's own codes for `response`,
+    `showAs`, `sensitivity` and `type`.
+  - `find_meeting_times`: the suggestions with most attendees free first, then
+    Graph's confidence, then the earliest, each with `start`, `end`,
+    `availableCount` of `attendeeCount`, every attendee's availability,
+    `organizerAvailability`, rooms and Graph's reason; `emptySuggestionsReason`
+    as Graph's code, or null.
+  - A value Graph did not give is `null`; a status code Graph adds later reads
+    as the field's `unknown` (or default) value. An answer that does not fit
+    its form goes on as text only, behind `OUTPUT_NOT_IN_FORM_NOTE`, without
+    `structuredContent`.
+- `list_events` reads `start` and `end` without an offset in the `timeZone`
+  given, as the tool says (they were read as UTC). Times are answered in that
+  zone when it is an IANA zone (e.g. `Europe/Copenhagen`); for another zone
+  name the answer is in UTC.
+
 ## 0.9.0
 
 - Spreadsheets from mail and files (#64), all three `read`, on the person's own

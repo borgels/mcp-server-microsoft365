@@ -613,19 +613,6 @@ export async function listCalendars(client: GraphClient) {
 }
 
 /** Events in a period (recurring ones as single occurrences), in one calendar or the default one. */
-export async function listEvents(
-  client: GraphClient,
-  input: { start: string; end: string; calendarId?: string; top?: number; timeZone?: string },
-) {
-  const path = input.calendarId ? `/me/calendars/${id(input.calendarId, 'calendarId')}/calendarView` : '/me/calendarView';
-  return (await client.request({
-    method: 'GET',
-    path,
-    query: { startDateTime: isoDate(input.start), endDateTime: isoDate(input.end), $select: EVENT_FIELDS, $orderby: 'start/dateTime', $top: input.top ?? 50 },
-    headers: prefer({ timeZone: input.timeZone }),
-  })).data;
-}
-
 /** One event, the body as text. */
 export async function getEvent(client: GraphClient, eventId: string, timeZone: string | undefined) {
   return (await client.request({
@@ -650,30 +637,6 @@ export async function getSchedule(
       startTime: dateTimeTimeZone(input.start, timeZone),
       endTime: dateTimeTimeZone(input.end, timeZone),
       availabilityViewInterval: input.intervalMinutes,
-    }),
-    headers: prefer({ timeZone }),
-  })).data;
-}
-
-/** Suggested times when the attendees are free. */
-export async function findMeetingTimes(
-  client: GraphClient,
-  input: { attendees: string[]; durationMinutes: number; start?: string; end?: string; timeZone?: string; maxCandidates?: number },
-) {
-  const timeZone = input.timeZone;
-  const timeConstraint =
-    input.start && input.end
-      ? { timeslots: [{ start: dateTimeTimeZone(input.start, timeZone), end: dateTimeTimeZone(input.end, timeZone) }] }
-      : undefined;
-  return (await client.request({
-    method: 'POST',
-    path: '/me/findMeetingTimes',
-    body: defined({
-      attendees: input.attendees.map(address => ({ type: 'required', emailAddress: { address } })),
-      meetingDuration: `PT${Math.round(input.durationMinutes)}M`,
-      timeConstraint,
-      maxCandidates: input.maxCandidates,
-      returnSuggestionReasons: true,
     }),
     headers: prefer({ timeZone }),
   })).data;

@@ -12,6 +12,7 @@
 import { MAX_BATCH_ITEMS } from './batch.js';
 import type { GatewayJsonObject, GatewayToolDefinition, GatewayUpstreamOperation } from './gateway.js';
 import { batchInputSchema } from './graph/batches.js';
+import { eventListSchema, MAX_EVENT_PAGES, EVENTS_PAGE_SIZE, meetingTimesSchema, outputJsonSchema } from './graph/calendar.js';
 import { MAX_COLLECT_FILES, MAX_COLLECT_MESSAGES, MAX_COLLECT_ROWS } from './graph/spreadsheets.js';
 import { MAX_ROWS_PER_CALL, MAX_SPREADSHEET_BYTES } from './spreadsheet.js';
 
@@ -394,13 +395,20 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'list_events',
     title: 'See my calendar',
-    description: 'The events in a period, recurring ones as single occurrences, in the default calendar or one named.',
+    description: `The events in a period, recurring ones as single occurrences, earliest first, in the default calendar or one named, with totals for the whole period: events, meetings, meeting time in minutes, whole-day and cancelled events, and invitations not answered. Times come with their offset in the zone given. Reads up to ${MAX_EVENT_PAGES * EVENTS_PAGE_SIZE} events; complete is false when the period has more.`,
     riskLevel: 'read',
     enabledByDefault: true,
     inputSchema: object(
-      { start: dateTime('From'), end: dateTime('To'), calendarId: str('A calendar id (from list_calendars).'), timeZone, top: top(100) },
+      {
+        start: dateTime('From'),
+        end: dateTime('To'),
+        calendarId: str('A calendar id (from list_calendars).'),
+        timeZone,
+        top: { ...top(100), description: 'Most events to list (default 50). The totals count every event in the period.' },
+      },
       ['start', 'end'],
     ),
+    outputSchema: outputJsonSchema(eventListSchema) as GatewayJsonObject,
     upstream: [GET('/me/calendarView'), GET('/me/calendars/{calendar}/calendarView')],
     permissions: ['Calendars.Read'],
   },
@@ -436,7 +444,8 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'find_meeting_times',
     title: 'Find a time for a meeting',
-    description: 'Suggested times when the person and the attendees are free. Changes nothing and sends nothing.',
+    description:
+      'Suggested times when the person and the attendees are free, most attendees free first, each with how many of them can. Changes nothing and sends nothing.',
     riskLevel: 'read',
     enabledByDefault: true,
     inputSchema: object(
@@ -450,6 +459,7 @@ const singlePersonalTools: readonly PersonalTool[] = [
       },
       ['attendees', 'durationMinutes'],
     ),
+    outputSchema: outputJsonSchema(meetingTimesSchema) as GatewayJsonObject,
     upstream: [POST('/me/findMeetingTimes')],
     permissions: ['Calendars.Read.Shared'],
   },
