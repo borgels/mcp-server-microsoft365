@@ -86,6 +86,12 @@ const mail = await gateway.callTool('search_mail', { query: 'tilbud', top: 10 })
 | Files | `search_files`, `list_folder`, `get_file`, `read_file_text`, `search_sites`, `list_site_drives` | `upload_file`, `upload_file_version`, `create_folder`, `move_file` |
 | Spreadsheets | `read_spreadsheet`, `collect_spreadsheet_attachments`, `collect_spreadsheets_in_folder` | |
 
+`list_events` and `find_meeting_times` answer in a fixed form, given in the
+catalog as `outputSchema`: totals for the whole period, `complete`, times as
+ISO 8601 with offset, and Graph's own status codes (see CHANGELOG 0.10.0).
+An answer that does not fit the form goes on as text only, without
+`structuredContent`.
+
 Refused before anything is sent, with a fixed text (`REFUSAL_TEXT`):
 changing or deleting a message that is not a draft, deleting an event that
 has attendees or that the person does not organise (cancel or decline it

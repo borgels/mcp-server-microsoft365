@@ -40,6 +40,8 @@ import {
 } from './graph/batches.js';
 import { pathSegment } from './graph/path.js';
 import * as personal from './graph/personal.js';
+import { eventListSchema, findMeetingTimesInForm, listEventsInForm, meetingTimesSchema } from './graph/calendar.js';
+import type { z } from 'zod/v4';
 import { RefusedError } from './graph/personal.js';
 import * as spreadsheets from './graph/spreadsheets.js';
 import { ProtectedTargetError, protectionPolicyFromEnv, type ProtectionPolicy } from './graph/protection.js';
@@ -84,6 +86,13 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
+  /**
+   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, when the tool has one.
+   * A successful call then returns its data as `structuredContent` in this form, so a host can list the form and check
+   * each answer against it. An answer that does not fit goes on as text only, without structuredContent. Absent for a
+   * tool that passes Microsoft Graph's data on as it is.
+   */
+  outputSchema?: GatewayJsonObject;
   /** Present on a batch tool only (see GatewayBatch). */
   batch?: GatewayBatch;
 }
@@ -164,6 +173,8 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: unknown };
+  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
+  readonly outputSchema?: { readonly [key: string]: unknown };
   /** Present on a batch tool only (see GatewayBatch). */
   readonly batch?: GatewayBatch;
   readonly upstream: readonly GatewayUpstreamOperation[];
@@ -1230,9 +1241,10 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
     case 'list_calendars':
       return jsonResult('Fetched calendars.', await personal.listCalendars(client));
     case 'list_events':
-      return jsonResult(
+      return formResult(
         'Fetched events.',
-        await personal.listEvents(client, { start: req('start'), end: req('end'), calendarId: s('calendarId'), top: n('top'), timeZone: s('timeZone') }),
+        eventListSchema,
+        await listEventsInForm(client, { start: req('start'), end: req('end'), calendarId: s('calendarId'), top: n('top'), timeZone: s('timeZone') }),
       );
     case 'get_event':
       return jsonResult('Fetched event.', await personal.getEvent(client, req('eventId'), s('timeZone')));
@@ -1248,9 +1260,10 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
         }),
       );
     case 'find_meeting_times':
-      return jsonResult(
+      return formResult(
         'Fetched meeting time suggestions.',
-        await personal.findMeetingTimes(client, {
+        meetingTimesSchema,
+        await findMeetingTimesInForm(client, {
           attendees: list('attendees') ?? [],
           durationMinutes: n('durationMinutes') ?? 30,
           start: s('start'),
@@ -1459,6 +1472,20 @@ function jsonResult(text: string, structuredContent: unknown): GatewayToolResult
     content: [{ type: 'text', text }],
     structuredContent: JSON.parse(JSON.stringify(structuredContent ?? null)) as GatewayJsonValue,
   };
+}
+
+/** In front of an answer that did not fit the tool's fixed form: the call went through, the data is below as text. */
+export const OUTPUT_NOT_IN_FORM_NOTE =
+  "The call succeeded, but the answer did not match the tool's declared output form, so it is given as text only below. Do not repeat the call.";
+
+/**
+ * The answer of a tool with a fixed form: its data as structuredContent once it fits the form. One that does not fit
+ * is never refused: it goes on as text only, behind a note that the call succeeded, marked as an error for the
+ * protocol only, because a client that has the form refuses a successful answer without structuredContent.
+ */
+function formResult(text: string, form: z.ZodType, data: unknown): GatewayToolResult {
+  if (form.safeParse(data).success) return jsonResult(text, data);
+  return { isError: true, content: [{ type: 'text', text: OUTPUT_NOT_IN_FORM_NOTE }, { type: 'text', text: JSON.stringify(data ?? null) }] };
 }
 
 function errorResult(text: string, failure?: GatewayFailure): GatewayToolResult {
