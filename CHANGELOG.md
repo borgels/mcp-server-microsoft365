@@ -9,7 +9,7 @@
   - `list_events`: the period (`period.from`, `period.to`), the zone the answer
     is in (`timeZone`), and every event of the period, read page by page (100
     a request, at most 1,000 events; `complete` is false when there are more,
-    when a later page could not be read, or when an event had no readable time). `totals` count all of them:
+    when a page or an event could not be read). `totals` count all of them:
     `events`, `meetings` (not cancelled, not whole-day, with attendees),
     `meetingMinutes` (inside the period), `allDay`, `cancelled` and
     `notResponded`. `events` lists the first `top` (default 50), earliest
@@ -21,7 +21,8 @@
     Graph's confidence, then the earliest, each with `start`, `end`,
     `availableCount` of `attendeeCount`, every attendee's availability,
     `organizerAvailability`, rooms and Graph's reason; `emptySuggestionsReason`
-    as Graph's code, or null.
+    as Graph's code, or null; `complete` is false when Graph gave as many
+    suggestions as `maxCandidates` asked for.
   - A value Graph did not give is `null`; a status code Graph adds later reads
     as the field's `unknown` (or default) value. An answer that does not fit
     its form goes on as text only, behind `OUTPUT_NOT_IN_FORM_NOTE`, without

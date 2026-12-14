@@ -245,6 +245,16 @@ describe('list_events in its fixed form', () => {
     expect(new URL(requests[0]!.url).searchParams.get('startDateTime')).toBe('2026-12-06T23:00:00.000Z');
   });
 
+  it('says it is not complete for a page without its list, a row that is not an event, or a broken time', async () => {
+    const broken = graphEvent({ id: 'evt-b', start: { dateTime: '2026-12-07T09:00:broken', timeZone: 'Europe/Copenhagen' } });
+    for (const body of [{}, { value: ['not an event', graphEvent()] }, { value: [broken, graphEvent()] }]) {
+      const { gateway } = gatewayWith(() => Response.json(body));
+      const result = await gateway.callTool('list_events', week);
+      expect(result.isError).toBeUndefined();
+      expect((result.structuredContent as EventList).complete).toBe(false);
+    }
+  });
+
   it('says there is nothing in an empty period', async () => {
     const { gateway } = gatewayWith(() => Response.json({ value: [] }));
     const data = (await gateway.callTool('list_events', week)).structuredContent as EventList;
@@ -302,6 +312,13 @@ describe('find_meeting_times in its fixed form', () => {
       ['2026-12-08T09:00:00+01:00', 1, 2],
     ]);
     expect(data.suggestions[1]).toMatchObject({ locations: ['Mødelokale 1'], confidence: 100, organizerAvailability: 'free', reason: 'All attendees are free.' });
+  });
+
+  it('says it is not complete when it found as many times as were asked for', async () => {
+    const { gateway } = gatewayWith(() => Response.json(answer));
+    const ask = { attendees: ['kollega1@example.com'], durationMinutes: 30, timeZone: 'Europe/Copenhagen' };
+    expect(((await gateway.callTool('find_meeting_times', { ...ask, maxCandidates: 3 })).structuredContent as MeetingTimes).complete).toBe(false);
+    expect(((await gateway.callTool('find_meeting_times', { ...ask, maxCandidates: 5 })).structuredContent as MeetingTimes).complete).toBe(true);
   });
 
   it('says why there is no time, and has no period without a window', async () => {

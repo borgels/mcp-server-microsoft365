@@ -204,7 +204,8 @@ function answerZone(timeZone: string | undefined): string {
 /** A Graph dateTimeTimeZone in the answer's zone (Graph was asked for that zone) as an instant. */
 function graphInstant(value: unknown, zone: string): number | undefined {
   const dateTime = record(value)?.dateTime;
-  if (typeof dateTime !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(dateTime)) return undefined;
+  if (typeof dateTime !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?$/.test(dateTime)) return undefined;
+  if (!Number.isFinite(Date.parse(`${normalWall(dateTime)}Z`))) return undefined;
   const graphZone = record(value)?.timeZone;
   return wallToInstant(dateTime, typeof graphZone === 'string' && knownZone(graphZone) ? graphZone : zone);
 }
@@ -252,9 +253,12 @@ export async function listEventsInForm(client: GraphClient, input: ListEventsInp
     headers,
   });
   for (let page = 1; ; page += 1) {
-    for (const entry of response.data?.value ?? []) {
+    const value = response.data?.value;
+    if (!Array.isArray(value)) complete = false;
+    for (const entry of Array.isArray(value) ? value : []) {
       const event = record(entry);
       if (event) raw.push(event);
+      else complete = false;
     }
     if (!response.nextLink) break;
     if (page >= MAX_EVENT_PAGES) {
@@ -399,6 +403,7 @@ export async function findMeetingTimesInForm(client: GraphClient, input: FindMee
 
   let complete = true;
   const suggestions: MeetingTimes['suggestions'] = [];
+  if (!Array.isArray(record(data)?.meetingTimeSuggestions)) complete = false;
   for (const entry of Array.isArray(record(data)?.meetingTimeSuggestions) ? (record(data)!.meetingTimeSuggestions as unknown[]) : []) {
     const suggestion = record(entry);
     const slot = record(suggestion?.meetingTimeSlot);
@@ -435,6 +440,8 @@ export async function findMeetingTimesInForm(client: GraphClient, input: FindMee
   suggestions.sort(
     (a, b) => b.availableCount - a.availableCount || (b.confidence ?? -1) - (a.confidence ?? -1) || Date.parse(a.start) - Date.parse(b.start),
   );
+  // As many as were asked for: there may be more free times.
+  if (input.maxCandidates !== undefined && suggestions.length >= input.maxCandidates) complete = false;
   const reason = nonEmpty(record(data)?.emptySuggestionsReason);
   return {
     period: fromAt !== undefined && toAt !== undefined && Number.isFinite(fromAt) && Number.isFinite(toAt) ? { from: formatInZone(fromAt, zone), to: formatInZone(toAt, zone) } : null,
