@@ -9,7 +9,7 @@
   - `list_events`: the period (`period.from`, `period.to`), the zone the answer
     is in (`timeZone`), and every event of the period, read page by page (100
     a request, at most 1,000 events; `complete` is false when there are more,
-    when a page or an event could not be read). `totals` count all of them:
+    or when a page or an event could not be read). `totals` count all of them:
     `events`, `meetings` (not cancelled, not whole-day, with attendees),
     `meetingMinutes` (inside the period), `allDay`, `cancelled` and
     `notResponded`. `events` lists the first `top` (default 50), earliest
