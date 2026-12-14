@@ -9,7 +9,7 @@
   - `list_events`: the period (`period.from`, `period.to`), the zone the answer
     is in (`timeZone`), and every event of the period, read page by page (100
     a request, at most 1,000 events; `complete` is false when there are more,
-    or when an event had no readable time). `totals` count all of them:
+    when a later page could not be read, or when an event had no readable time). `totals` count all of them:
     `events`, `meetings` (not cancelled, not whole-day, with attendees),
     `meetingMinutes` (inside the period), `allDay`, `cancelled` and
     `notResponded`. `events` lists the first `top` (default 50), earliest
@@ -25,7 +25,7 @@
   - A value Graph did not give is `null`; a status code Graph adds later reads
     as the field's `unknown` (or default) value. An answer that does not fit
     its form goes on as text only, behind `OUTPUT_NOT_IN_FORM_NOTE`, without
-    `structuredContent`.
+    `structuredContent` and marked `isError` for the protocol only.
 - `list_events` reads `start` and `end` without an offset in the `timeZone`
   given, as the tool says (they were read as UTC). Times are answered in that
   zone when it is an IANA zone (e.g. `Europe/Copenhagen`); for another zone

@@ -214,6 +214,17 @@ describe('list_events in its fixed form', () => {
     expect(data.total).toBe(MAX_EVENT_PAGES);
   });
 
+  it('answers what it read, not complete, when a later page fails', async () => {
+    const paged = pagedCalendar(WEEK, 2);
+    const { gateway } = gatewayWith(req =>
+      new URL(req.url).searchParams.get('$skip') === '4' ? Response.json({ error: { code: 'ServiceUnavailable' } }, { status: 400 }) : paged(req),
+    );
+    const result = await gateway.callTool('list_events', week);
+    const data = result.structuredContent as EventList;
+    expect(result.isError).toBeUndefined();
+    expect(data).toMatchObject({ complete: false, total: 4 });
+  });
+
   it('leaves out an event without a readable time, and says it is not complete', async () => {
     const { gateway } = gatewayWith(pagedCalendar([graphEvent(), graphEvent({ id: 'evt-x', start: null })], 100));
     const data = (await gateway.callTool('list_events', week)).structuredContent as EventList;

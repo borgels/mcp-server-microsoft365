@@ -153,7 +153,10 @@ export function offsetMinutes(ms: number, zone: string): number {
   return match[1] === '-' ? -minutes : minutes;
 }
 
-/** A wall-clock time in a zone (no offset), as an instant. */
+/**
+ * A wall-clock time in a zone (no offset), as an instant. In the hour that repeats when summer time ends, the later
+ * (standard time) instant is chosen: Graph's local time does not say which, and whole-day events need local times.
+ */
 export function wallToInstant(wall: string, zone: string): number {
   const asUtc = Date.parse(`${normalWall(wall)}Z`);
   const first = asUtc - offsetMinutes(asUtc, zone) * 60_000;
@@ -258,7 +261,13 @@ export async function listEventsInForm(client: GraphClient, input: ListEventsInp
       complete = false;
       break;
     }
-    response = await client.request<{ value?: unknown[] }>({ method: 'GET', path: response.nextLink, headers });
+    try {
+      response = await client.request<{ value?: unknown[] }>({ method: 'GET', path: response.nextLink, headers });
+    } catch {
+      // A later page that cannot be read: what was read is answered, marked as not complete.
+      complete = false;
+      break;
+    }
   }
 
   const rows: EventRow[] = [];

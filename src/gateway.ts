@@ -1480,11 +1480,12 @@ export const OUTPUT_NOT_IN_FORM_NOTE =
 
 /**
  * The answer of a tool with a fixed form: its data as structuredContent once it fits the form. One that does not fit
- * is never refused: it goes on as text only, behind a note that the call succeeded.
+ * is never refused: it goes on as text only, behind a note that the call succeeded, marked as an error for the
+ * protocol only, because a client that has the form refuses a successful answer without structuredContent.
  */
 function formResult(text: string, form: z.ZodType, data: unknown): GatewayToolResult {
   if (form.safeParse(data).success) return jsonResult(text, data);
-  return { content: [{ type: 'text', text: OUTPUT_NOT_IN_FORM_NOTE }, { type: 'text', text: JSON.stringify(data ?? null) }] };
+  return { isError: true, content: [{ type: 'text', text: OUTPUT_NOT_IN_FORM_NOTE }, { type: 'text', text: JSON.stringify(data ?? null) }] };
 }
 
 function errorResult(text: string, failure?: GatewayFailure): GatewayToolResult {
