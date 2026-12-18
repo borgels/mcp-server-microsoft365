@@ -46,6 +46,32 @@ import { RefusedError } from './graph/personal.js';
 import * as spreadsheets from './graph/spreadsheets.js';
 import { ProtectedTargetError, protectionPolicyFromEnv, type ProtectionPolicy } from './graph/protection.js';
 import { PERSONAL_TOOL_NAMES, personalTools } from './personal-tools.js';
+import {
+  FILE_LINK_REFUSED,
+  FILE_LINKS_UNAVAILABLE,
+  fileLinkIdsInForm,
+  isFileType,
+  safeFileName,
+  type FileLinkRequest,
+  type FileLinkResult,
+  type FileLinks,
+  type FileType,
+  type InlineImage,
+} from './attachments.js';
+import { FileRefusedError } from './graph/files.js';
+import * as personalFiles from './graph/personal-files.js';
+
+export {
+  FILE_LINK_REFUSED,
+  FILE_LINKS_UNAVAILABLE,
+  FILE_TYPES,
+  MAX_INLINE_IMAGE_BYTES,
+  type FileLinkRequest,
+  type FileLinkResult,
+  type FileLinks,
+  type FileReference as GatewayFileReference,
+  type FileType as GatewayFileType,
+} from './attachments.js';
 
 export {
   MICROSOFT365_DELEGATED_PERMISSIONS,
@@ -79,6 +105,23 @@ export interface GatewayBatch {
   readonly itemLogFields: readonly string[];
 }
 
+/**
+ * A tool that puts a file into Microsoft 365 (src/attachments.ts): `field` is the input field that takes the file as
+ * base64, `nameField` and `typeField` the fields for its name and content type, each a string in the input schema.
+ * `maxBytes` is the largest file, decoded. `types` are the types a host may fill in itself (keys of FILE_TYPES); the
+ * tool takes any kind of file from the AI as well (an Office document, a zip). The server checks the file again.
+ */
+export interface GatewayFileField {
+  readonly field: string;
+  readonly nameField?: string;
+  readonly typeField?: string;
+  readonly maxBytes: number;
+  readonly types: readonly FileType[];
+}
+
+/** An image in an answer (`shown`): base64 JPEG or PNG of at most MAX_INLINE_IMAGE_BYTES. */
+export type GatewayImageContent = InlineImage;
+
 export interface GatewayToolDefinition {
   name: string;
   title: string;
@@ -95,6 +138,8 @@ export interface GatewayToolDefinition {
   outputSchema?: GatewayJsonObject;
   /** Present on a batch tool only (see GatewayBatch). */
   batch?: GatewayBatch;
+  /** Present on a tool that puts a file into Microsoft 365 only (see GatewayFileField). */
+  file?: GatewayFileField;
 }
 
 /**
@@ -110,7 +155,23 @@ export interface GatewayToolResult {
   isError?: boolean;
   /** On an error result from Microsoft Graph only (host mode): its HTTP status and request id (see GatewayFailure). */
   failure?: GatewayFailure;
+  /**
+   * A small image the answer shows (a JPEG or PNG file of at most MAX_INLINE_IMAGE_BYTES, from get_attachment or
+   * get_file_content), in MCP content form, for the host to put after `content`. Absent on other answers and on errors.
+   */
+  shown?: GatewayImageContent[];
 }
+
+/**
+ * An opened file (openFile), or the error result that stopped it. `body` streams the bytes from Microsoft 365 as they
+ * arrive: nothing is read ahead or kept. `fileName` is the file's current name, made safe for a download.
+ */
+export type GatewayOpenedFile =
+  | { ok: true; body: ReadableStream<Uint8Array>; fileName: string; contentType: string; sizeBytes?: number }
+  | { ok: false; result: GatewayToolResult };
+
+/** The tools that show a file as a link, and so the tools openFile opens files for. */
+export const FILE_LINK_TOOLS: readonly string[] = Object.freeze(['get_attachment', 'get_file_content']);
 
 export interface Microsoft365GatewayOptions extends GraphClientOptions {
   /**
@@ -131,6 +192,13 @@ export interface Microsoft365GatewayOptions extends GraphClientOptions {
    * should always pass it.
    */
   policy?: Microsoft365InstancePolicy;
+  /**
+   * Short-lived file links. get_attachment and get_file_content call it with the tool's name, the file's ids (1 to 8
+   * short, plain values) and its name, type and size, and answer with the host's https link and its expiry instead of
+   * the bytes. When the link is opened, the host streams the file with `openFile` and the same tool and ids. Without
+   * a hook those tools are refused (FILE_LINKS_UNAVAILABLE).
+   */
+  fileLinks?: FileLinks;
 }
 
 /**
@@ -177,6 +245,8 @@ export interface GatewayToolCatalogEntry {
   readonly outputSchema?: { readonly [key: string]: unknown };
   /** Present on a batch tool only (see GatewayBatch). */
   readonly batch?: GatewayBatch;
+  /** Present on a tool that puts a file into Microsoft 365 only (see GatewayFileField). */
+  readonly file?: GatewayFileField;
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -646,6 +716,24 @@ function checkedBatch(tool: GatewayToolDefinition): GatewayBatch {
   return { itemsField: 'items', maxItems: batch.maxItems, itemLogFields: [...batch.itemLogFields] };
 }
 
+/** A file tool's mark, checked: its fields are strings in the input schema, a positive size, known types. */
+function checkedFile(tool: GatewayToolDefinition): GatewayFileField {
+  const file = tool.file as GatewayFileField;
+  if (!Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1) throw new Error(`${tool.name}: file.maxBytes must be a positive whole number.`);
+  if (file.types.length === 0 || !file.types.every(isFileType)) throw new Error(`${tool.name}: file.types must name known types.`);
+  const properties = (tool.inputSchema.properties ?? {}) as Record<string, { type?: unknown }>;
+  for (const field of [file.field, file.nameField, file.typeField]) {
+    if (field !== undefined && properties[field]?.type !== 'string') throw new Error(`${tool.name}: the file field ${field} must be a string in the input schema.`);
+  }
+  return {
+    field: file.field,
+    ...(file.nameField === undefined ? {} : { nameField: file.nameField }),
+    ...(file.typeField === undefined ? {} : { typeField: file.typeField }),
+    maxBytes: file.maxBytes,
+    types: [...file.types],
+  };
+}
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object') {
     for (const entry of Object.values(value as Record<string, unknown>)) deepFreeze(entry);
@@ -674,6 +762,7 @@ export const microsoft365ToolCatalog: readonly GatewayToolCatalogEntry[] = deepF
   ...personalTools.map(({ upstream, permissions, ...tool }) => ({
     ...(structuredClone(tool) as GatewayToolDefinition),
     ...(tool.batch ? { batch: checkedBatch(tool) } : {}),
+    ...(tool.file ? { file: checkedFile(tool) } : {}),
     upstream: upstream.map(operation => ({ ...operation })),
     broad: false,
     access: 'delegated' as const,
@@ -698,7 +787,8 @@ const TOOL_NAMES: ReadonlySet<string> = new Set(microsoft365GatewayTools.map(too
  */
 export function createMicrosoft365Gateway(options: Microsoft365GatewayOptions = {}) {
   if (options.policy !== undefined) return createHostGateway(options, options.policy);
-  return createEnvGateway(options);
+  const { tools, callTool, openFile } = createEnvGateway(options);
+  return { tools, callTool, openFile };
 }
 
 /** The only address a host-mode instance sends its token to. */
@@ -746,6 +836,7 @@ function createHostGateway(options: Microsoft365GatewayOptions, hostPolicy: Micr
       scope: GRAPH_DEFAULT_SCOPE,
       timeoutMs: options.timeoutMs ?? GRAPH_DEFAULT_TIMEOUT_MS,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.fileLinks ? { fileLinks: linksWithoutToken(options.fileLinks, accessToken) } : {}),
     },
     {
       allowPasswordReset: false,
@@ -770,25 +861,123 @@ function createHostGateway(options: Microsoft365GatewayOptions, hostPolicy: Micr
       if (invalid) return withoutToken(errorResult(`Invalid input for ${tool.name}: ${INVALID_TEXT[invalid]}`), accessToken);
       try {
         // A withheld batch never reads as if nothing happened: its rows may have been carried out.
-        return withoutToken(await inner.callTool(tool.name, input), accessToken, isBatchTool(tool.name));
+        const result = withoutToken(await inner.callTool(tool.name, input), accessToken, isBatchTool(tool.name));
+        // Images are passed on as they are, but never one whose bytes hold the token.
+        return imagesWithoutToken(result, accessToken);
       } catch (error) {
-        if (error instanceof GraphHttpError) {
-          // The status and request id as metadata, checked against the token like the rest of the result, then
-          // checked again for their form as the last step.
-          const failed = errorResult(`Microsoft Graph request failed with HTTP ${error.status}`, failureWithoutToken(error, accessToken));
-          return withFailureInForm(withoutToken(failed, accessToken));
-        }
-        if (error instanceof ProtectedTargetError) {
-          // A refusal because a directory lookup failed at Graph keeps that HTTP failure's metadata.
-          const refused = errorResult('Refused: the target is protected.', failureWithoutToken(error, accessToken));
-          return withFailureInForm(withoutToken(refused, accessToken));
-        }
-        // A personal tool refused the change before anything was sent: a fixed text chosen by its code.
-        if (error instanceof RefusedError) return errorResult(personal.REFUSAL_TEXT[error.code]);
-        return errorResult('The Microsoft 365 call could not be completed.');
+        return hostError(error, accessToken);
+      }
+    },
+
+    /**
+     * Open a file as a stream, for a link made through `fileLinks`: the tool and the ids the host got in its hook.
+     * Only for a tool this instance offers (get_attachment, get_file_content), checked like a call of it. The bytes
+     * are passed on as they arrive and nothing is kept; a stream that would pass on the instance's token is stopped.
+     */
+    async openFile(toolName: string, ids: Record<string, string>): Promise<GatewayOpenedFile> {
+      const tool = typeof toolName === 'string' ? byName.get(toolName) : undefined;
+      if (!tool || !FILE_LINK_TOOLS.includes(tool.name)) return { ok: false, result: errorResult('Refused: the tool does not show files on this instance.') };
+      const checked = fileLinkIdsInForm(ids);
+      if (!checked) return { ok: false, result: errorResult(OPEN_FILE_IDS_INVALID) };
+      try {
+        const opened = await inner.openFileOrThrow(tool.name, checked);
+        const fileName = opened.fileName.includes(accessToken) ? 'file' : opened.fileName;
+        const contentType = opened.contentType.includes(accessToken) ? 'application/octet-stream' : opened.contentType;
+        return {
+          ok: true,
+          body: stopOnToken(opened.body, accessToken),
+          fileName,
+          contentType,
+          ...(opened.sizeBytes === undefined ? {} : { sizeBytes: opened.sizeBytes }),
+        };
+      } catch (error) {
+        return { ok: false, result: hostError(error, accessToken) };
       }
     },
   };
+}
+
+/** openFile's answer to ids that are not the ones a file tool gave its link. Fixed: it never repeats them. */
+const OPEN_FILE_IDS_INVALID = 'Invalid input for openFile: the ids the tool gave to fileLinks are required.';
+
+/** A failed host-mode call or openFile as a result: fixed texts, Graph's status and request id as metadata. */
+function hostError(error: unknown, accessToken: string): GatewayToolResult {
+  if (error instanceof GraphHttpError) {
+    // The status and request id as metadata, checked against the token like the rest of the result, then
+    // checked again for their form as the last step.
+    const failed = errorResult(`Microsoft Graph request failed with HTTP ${error.status}`, failureWithoutToken(error, accessToken));
+    return withFailureInForm(withoutToken(failed, accessToken));
+  }
+  if (error instanceof ProtectedTargetError) {
+    // A refusal because a directory lookup failed at Graph keeps that HTTP failure's metadata.
+    const refused = errorResult('Refused: the target is protected.', failureWithoutToken(error, accessToken));
+    return withFailureInForm(withoutToken(refused, accessToken));
+  }
+  // A personal tool refused the change before anything was sent: a fixed text chosen by its code.
+  if (error instanceof RefusedError) return errorResult(personal.REFUSAL_TEXT[error.code]);
+  // A file refused before anything was sent, or a link the host did not give: our own texts, never the input.
+  if (error instanceof FileRefusedError) return withoutToken(errorResult(error.message), accessToken);
+  if (error instanceof Error && error.message === FILE_LINK_REFUSED) return errorResult(FILE_LINK_REFUSED);
+  return errorResult('The Microsoft 365 call could not be completed.');
+}
+
+/**
+ * openFile's error in the standalone gateway: fixed texts only, never Graph's text, a path or an id. Our own refusals
+ * keep their fixed text; a Graph failure gives its HTTP status.
+ */
+function openFileError(error: unknown): GatewayToolResult {
+  if (error instanceof RefusedError) return errorResult(personal.REFUSAL_TEXT[error.code]);
+  if (error instanceof FileRefusedError) return errorResult(error.message);
+  if (error instanceof GraphHttpError) return errorResult(`Microsoft Graph request failed with HTTP ${error.status}`);
+  return errorResult('The file could not be opened.');
+}
+
+/** The text when the details of a file to link hold the instance's token. */
+const FILE_LINK_TOKEN_REFUSED = 'The file cannot be linked: its details match the access of this instance.';
+
+/** The host's fileLinks, never asked with a request that holds the instance's token. */
+function linksWithoutToken(links: FileLinks, accessToken: string): FileLinks {
+  return async request => {
+    if (JSON.stringify(request).includes(accessToken)) throw new FileRefusedError(FILE_LINK_TOKEN_REFUSED);
+    return links(request);
+  };
+}
+
+/** The result without an image whose bytes or base64 hold the token, and with only JPEG or PNG images in form. */
+function imagesWithoutToken(result: GatewayToolResult, accessToken: string): GatewayToolResult {
+  const { shown, ...rest } = result;
+  if (result.isError || !Array.isArray(shown)) return rest;
+  const images = shown.filter(
+    image =>
+      image?.type === 'image' &&
+      typeof image.data === 'string' &&
+      (image.mimeType === 'image/jpeg' || image.mimeType === 'image/png') &&
+      !image.data.includes(accessToken) &&
+      !Buffer.from(image.data, 'base64').includes(accessToken),
+  );
+  return images.length > 0 ? { ...rest, shown: images.map((image): GatewayImageContent => ({ type: 'image', data: image.data, mimeType: image.mimeType })) } : rest;
+}
+
+/**
+ * The stream with a check for the token: the piece that would complete it is never passed on, and the stream ends
+ * with an error instead. A token cut over two pieces is found as well.
+ */
+function stopOnToken(body: ReadableStream<Uint8Array>, accessToken: string): ReadableStream<Uint8Array> {
+  const token = Buffer.from(accessToken, 'utf8');
+  let tail = Buffer.alloc(0);
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const joined = Buffer.concat([tail, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)]);
+        if (joined.includes(token)) {
+          controller.error(new Error('The file was stopped.'));
+          return;
+        }
+        tail = Buffer.from(joined.subarray(Math.max(0, joined.length - (token.length - 1))));
+        controller.enqueue(chunk);
+      },
+    }),
+  );
 }
 
 function definedOnly(value: Partial<ProtectionPolicy>): Partial<ProtectionPolicy> {
@@ -802,13 +991,14 @@ const INVALID_TEXT: Readonly<Record<InvalidInput, string>> = {
   not_object: 'the input must be an object.',
   unknown_field: 'a field is not in the schema.',
   wrong_type: 'a field has the wrong type.',
-  out_of_range: 'a number is outside its range.',
+  out_of_range: 'a number is outside its range, or a text is longer than the field takes.',
   missing_field: 'a required field is missing.',
   row_count: 'the number of rows is outside the range the tool takes.',
 };
 
 interface SchemaNode {
   type?: string;
+  maxLength?: number;
   minimum?: number;
   maximum?: number;
   minItems?: number;
@@ -845,7 +1035,8 @@ function invalidObject(schema: SchemaNode, input: unknown): InvalidInput | undef
 function invalidValue(schema: SchemaNode, value: unknown): InvalidInput | undefined {
   switch (schema.type) {
     case 'string':
-      return typeof value === 'string' ? undefined : 'wrong_type';
+      if (typeof value !== 'string') return 'wrong_type';
+      return typeof schema.maxLength === 'number' && value.length > schema.maxLength ? 'out_of_range' : undefined;
     case 'number':
       if (typeof value !== 'number' || !Number.isFinite(value)) return 'wrong_type';
       if (typeof schema.minimum === 'number' && value < schema.minimum) return 'out_of_range';
@@ -907,8 +1098,46 @@ function withoutToken(result: GatewayToolResult, token: string, batch = false): 
 }
 
 function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?: ProtectionPolicy) {
-  const { protection, policy: _policy, ...clientOptions } = options;
+  const { protection, policy: _policy, fileLinks, ...clientOptions } = options;
   const client = new GraphClient(clientOptions);
+  /** The host's links for one tool: the request gets the tool's name, and its ids are checked for form. */
+  const linksFor = (tool: string): personalFiles.ToolFileLinks | undefined => {
+    if (!fileLinks) return undefined;
+    return async file => {
+      const ids = fileLinkIdsInForm(file.ids);
+      if (!ids) throw new RefusedError('not_linkable');
+      const size = file.sizeBytes;
+      const request: FileLinkRequest = {
+        tool,
+        ids,
+        fileName: safeFileName(file.fileName),
+        contentType: file.contentType,
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+      let link: FileLinkResult;
+      try {
+        link = await fileLinks(request);
+      } catch (error) {
+        if (error instanceof FileRefusedError) throw error;
+        throw new Error(FILE_LINK_REFUSED);
+      }
+      return link;
+    };
+  };
+  /** Opens a file for openFile, by the tool that linked it and the ids it gave; throws on any failure. */
+  const openFileOrThrow = async (toolName: string, ids: Record<string, string>): Promise<personalFiles.OpenedFile> => {
+    if (toolName === 'get_attachment') {
+      const input = personalFiles.attachmentIds(ids);
+      if (!input) throw new FileRefusedError(OPEN_FILE_IDS_INVALID);
+      return personalFiles.openAttachment(client, input);
+    }
+    if (toolName === 'get_file_content') {
+      const input = personalFiles.driveFileIds(ids);
+      if (!input) throw new FileRefusedError(OPEN_FILE_IDS_INVALID);
+      return personalFiles.openDriveFile(client, input);
+    }
+    throw new FileRefusedError('Refused: the tool does not show files.');
+  };
   const policy: ProtectionPolicy = fixedProtection ?? { ...protectionPolicyFromEnv() };
   if (!fixedProtection) {
     for (const [key, value] of Object.entries(protection ?? {})) {
@@ -918,6 +1147,18 @@ function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?:
 
   return {
     tools: microsoft365GatewayTools,
+    openFileOrThrow,
+    /** Open a file as a stream, for a link made through `fileLinks` (see the host-mode openFile). */
+    async openFile(toolName: string, ids: Record<string, string>): Promise<GatewayOpenedFile> {
+      const checked = fileLinkIdsInForm(ids);
+      if (!checked) return { ok: false, result: errorResult(OPEN_FILE_IDS_INVALID) };
+      try {
+        const opened = await openFileOrThrow(toolName, checked);
+        return { ok: true, ...opened };
+      } catch (error) {
+        return { ok: false, result: openFileError(error) };
+      }
+    },
     async callTool(toolName: string, input: GatewayJsonObject = {}): Promise<GatewayToolResult> {
       switch (toolName) {
         case 'get_user':
@@ -1082,7 +1323,7 @@ function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?:
           return batchResult(removeGroupMembers(client, rowsOf(input, groupMemberRow), policy));
 
         default:
-          if (PERSONAL_TOOL_NAMES.has(toolName)) return callPersonalTool(client, toolName, input);
+          if (PERSONAL_TOOL_NAMES.has(toolName)) return callPersonalTool(client, toolName, input, linksFor(toolName));
           return errorResult(`Unsupported Microsoft 365 gateway tool: ${toolName}`);
       }
     },
@@ -1095,7 +1336,12 @@ function rawString(value: GatewayJsonValue | undefined): string | undefined {
 }
 
 /** Runs one personal tool on the person's own data. A value the tool does not take is a RefusedError. */
-async function callPersonalTool(client: GraphClient, toolName: string, input: GatewayJsonObject): Promise<GatewayToolResult> {
+async function callPersonalTool(
+  client: GraphClient,
+  toolName: string,
+  input: GatewayJsonObject,
+  links: personalFiles.ToolFileLinks | undefined,
+): Promise<GatewayToolResult> {
   const s = (name: string) => stringValue(input[name]);
   const req = (name: string) => requiredString(input[name], name);
   const n = (name: string) => numberValue(input[name]);
@@ -1124,6 +1370,8 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
     isOnlineMeeting: b('isOnlineMeeting'),
     showAs: s('showAs'),
   });
+  /** The file of a mail tool's input, checked before anything is sent; undefined when none is given. */
+  const file = () => personal.mailFile({ fileName: rawString(input.fileName), contentBase64: rawString(input.contentBase64), contentType: s('contentType') });
   const collectOptions = (): spreadsheets.CollectOptions => ({
     sheet: s('sheet'),
     allSheets: b('allSheets'),
@@ -1196,12 +1444,22 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
       return jsonResult('Fetched mail folders.', await personal.listMailFolders(client, s('parentFolderId')));
     case 'list_attachments':
       return jsonResult('Fetched attachments.', await personal.listAttachments(client, req('messageId')));
+    case 'get_attachment': {
+      // Refused before anything is sent when the host gives no links.
+      if (!links) return errorResult(FILE_LINKS_UNAVAILABLE);
+      return linkedResult('Fetched a link to the attachment.', await personalFiles.getAttachment(client, { messageId: req('messageId'), attachmentId: req('attachmentId') }, links));
+    }
     case 'get_attachment_text':
       return jsonResult('Fetched attachment.', await personal.getAttachmentText(client, req('messageId'), req('attachmentId')));
     case 'get_automatic_replies':
       return jsonResult('Fetched automatic replies.', await personal.getAutomaticReplies(client));
     case 'create_draft':
-      return jsonResult('Created draft.', await personal.createDraft(client, draft()));
+      return jsonResult('Created draft.', await personal.createDraft(client, draft(), file()));
+    case 'add_draft_attachment': {
+      const attachment = file();
+      if (!attachment) throw new RefusedError('content_missing');
+      return jsonResult('Attached file.', await personal.addDraftAttachment(client, req('messageId'), attachment));
+    }
     case 'update_draft':
       return jsonResult('Updated draft.', await personal.updateDraft(client, req('messageId'), draft()));
     case 'create_reply_draft':
@@ -1220,7 +1478,7 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
     case 'send_draft':
       return jsonResult('Sent draft.', await personal.sendDraft(client, req('messageId')));
     case 'send_mail':
-      return jsonResult('Sent message.', await personal.sendMail(client, draft()));
+      return jsonResult('Sent message.', await personal.sendMail(client, draft(), file()));
     case 'reply':
       return jsonResult('Sent reply.', await personal.reply(client, req('messageId'), rawString(input.comment) ?? '', b('replyAll')));
     case 'forward':
@@ -1293,6 +1551,10 @@ async function callPersonalTool(client: GraphClient, toolName: string, input: Ga
       return jsonResult('Fetched file.', await personal.getFile(client, s('driveId'), req('itemId')));
     case 'read_file_text':
       return jsonResult('Fetched file text.', await personal.readFileText(client, s('driveId'), req('itemId')));
+    case 'get_file_content': {
+      if (!links) return errorResult(FILE_LINKS_UNAVAILABLE);
+      return linkedResult('Fetched a link to the file.', await personalFiles.getFileContent(client, { driveId: s('driveId'), itemId: req('itemId') }, links));
+    }
     case 'search_sites':
       return jsonResult('Fetched sites.', await personal.searchSites(client, req('query')));
     case 'list_site_drives':
@@ -1465,6 +1727,12 @@ async function batchResult(run: Promise<BatchOutcome>): Promise<GatewayToolResul
   }
   const result = jsonResult(batchSummary(outcome), outcome);
   return batchChangedNothing(outcome) ? { ...result, isError: true } : result;
+}
+
+/** A file as a link: the reference as data, and a small image of it in `shown`. */
+function linkedResult(text: string, linked: personalFiles.LinkedFile): GatewayToolResult {
+  const result = jsonResult(text, linked.reference);
+  return linked.image ? { ...result, shown: [linked.image] } : result;
 }
 
 function jsonResult(text: string, structuredContent: unknown): GatewayToolResult {

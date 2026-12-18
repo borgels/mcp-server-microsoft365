@@ -11,6 +11,8 @@ import type { GraphClient, GraphQueryValue } from './client.js';
 import { GraphHttpError } from '../errors.js';
 import { pathSegment } from './path.js';
 import { extensionOf, isSpreadsheetName } from '../spreadsheet.js';
+import { decodeAnyFile, MAX_FILE_BYTES, type CheckedFile } from './files.js';
+import { attachToMessage, fileAttachment, MAX_INLINE_ATTACHMENT_BYTES, sendInPieces } from './personal-files.js';
 
 /** Why a change was refused before anything was sent. The code is the message, and both are fixed. */
 export type RefusalCode =
@@ -33,7 +35,9 @@ export type RefusalCode =
   | 'spreadsheet_too_large'
   | 'spreadsheet_unpacked_too_large'
   | 'spreadsheet_invalid'
-  | 'sheet_not_found';
+  | 'sheet_not_found'
+  | 'not_a_file'
+  | 'not_linkable';
 
 export class RefusedError extends Error {
   readonly code: RefusalCode;
@@ -55,7 +59,7 @@ export const REFUSAL_TEXT: Readonly<Record<RefusalCode, string>> = {
   query_with_unread: 'Refused: unreadOnly cannot be combined with query.',
   no_change: 'Refused: give at least one field to change.',
   content_missing: 'Refused: give the content as text or as contentBase64, not both and not neither.',
-  content_too_large: 'Refused: the content is larger than 4 MB.',
+  content_too_large: 'Refused: the content is larger than 20 MB.',
   invalid_value: 'Refused: a value is not one the tool takes.',
   not_text: 'Refused: the file is not a text file of at most 1 MB.',
   use_read_spreadsheet: 'Refused: the file is a spreadsheet or a CSV file larger than 1 MB; read it with read_spreadsheet.',
@@ -66,10 +70,14 @@ export const REFUSAL_TEXT: Readonly<Record<RefusalCode, string>> = {
   spreadsheet_unpacked_too_large: 'Refused: the workbook unpacks to more than the server reads (128 MB); export the sheet as .csv or split the file.',
   spreadsheet_invalid: 'Refused: the file could not be read as a spreadsheet; it may be damaged.',
   sheet_not_found: 'Refused: the workbook has no sheet by that name or number.',
+  not_a_file: 'Refused: it is not a file (an attached message or event, a link to a file in the cloud, or a folder).',
+  not_linkable: 'Refused: a link cannot be made for this file; its ids are too long.',
 };
 
-/** Largest upload sent in one request (Graph's simple upload takes more; we keep it small). */
+/** Largest upload sent in one request (Graph's simple upload); a larger file goes in an upload session. */
 export const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+/** Largest file put into a drive or on a message. */
+export { MAX_FILE_BYTES };
 /** Largest text read from a file or an attachment. */
 export const MAX_TEXT_BYTES = 1024 * 1024;
 
@@ -378,9 +386,49 @@ function messageFields(input: DraftInput) {
   });
 }
 
-/** A new draft in Drafts. Nothing is sent. */
-export async function createDraft(client: GraphClient, input: DraftInput) {
-  return (await client.post('/me/messages', messageFields(input))).data;
+/** A file to put on a message, as a tool takes it. */
+export interface FileFields {
+  fileName?: string;
+  contentBase64?: string;
+  contentType?: string;
+}
+
+/** The file of a mail tool's input, checked, or undefined when none is given. */
+export function mailFile(input: FileFields): CheckedFile | undefined {
+  if (input.contentBase64 === undefined) {
+    if (input.fileName !== undefined || input.contentType !== undefined) throw new RefusedError('content_missing');
+    return undefined;
+  }
+  return decodeAnyFile({ fileName: input.fileName, contentBase64: input.contentBase64, contentType: input.contentType }, MAX_FILE_BYTES);
+}
+
+/** A message as Graph answers it, without the content of any attachment it echoes. */
+function withoutAttachmentContent(message: unknown): unknown {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return message;
+  const { attachments: _attachments, ...rest } = message as Record<string, unknown>;
+  return rest;
+}
+
+/**
+ * A new draft in Drafts, with a file on it when one is given (in the request up to 3 MB, else in an upload session on
+ * the new draft). Nothing is sent.
+ */
+export async function createDraft(client: GraphClient, input: DraftInput, file?: CheckedFile) {
+  if (file && file.bytes.byteLength <= MAX_INLINE_ATTACHMENT_BYTES) {
+    return withoutAttachmentContent((await client.post('/me/messages', { ...messageFields(input), attachments: [fileAttachment(file)] })).data);
+  }
+  const draft = (await client.post<{ id?: unknown }>('/me/messages', messageFields(input))).data;
+  if (file) {
+    if (typeof draft?.id !== 'string') throw new Error('Microsoft Graph gave no id for the new draft.');
+    await attachToMessage(client, draft.id, file);
+  }
+  return draft;
+}
+
+/** Puts a file on a draft (in the request up to 3 MB, else in an upload session). Refused for a message that is not a draft. */
+export async function addDraftAttachment(client: GraphClient, messageId: string, file: CheckedFile) {
+  await assertDraft(client, messageId);
+  return attachToMessage(client, messageId, file);
 }
 
 /** Refuses unless the message is a draft (read just before the change). */
@@ -556,9 +604,28 @@ export async function sendDraft(client: GraphClient, messageId: string) {
   return { sent: true, id: messageId };
 }
 
-/** Sends a new message from the person, saved in Sent Items. A sent message cannot be called back. */
-export async function sendMail(client: GraphClient, input: DraftInput) {
-  await client.post('/me/sendMail', { message: messageFields(input), saveToSentItems: true });
+/**
+ * Sends a new message from the person, saved in Sent Items, with a file on it when one is given. A file up to 3 MB
+ * goes in the request; a larger one is put on a new draft in an upload session, and the draft is sent. Should putting
+ * the file on fail, that draft is deleted again (it was never sent). A sent message cannot be called back.
+ */
+export async function sendMail(client: GraphClient, input: DraftInput, file?: CheckedFile) {
+  if (!file || file.bytes.byteLength <= MAX_INLINE_ATTACHMENT_BYTES) {
+    const message = file ? { ...messageFields(input), attachments: [fileAttachment(file)] } : messageFields(input);
+    await client.post('/me/sendMail', { message, saveToSentItems: true });
+    return { sent: true };
+  }
+  const draft = (await client.post<{ id?: unknown }>('/me/messages', messageFields(input))).data;
+  if (typeof draft?.id !== 'string') throw new Error('Microsoft Graph gave no id for the new draft.');
+  const draftId = draft.id;
+  try {
+    await attachToMessage(client, draftId, file);
+  } catch (error) {
+    // Only before it is sent: the new draft has had no effect outside the mailbox.
+    await client.delete(`/me/messages/${id(draftId, 'messageId')}`).catch(() => undefined);
+    throw error;
+  }
+  await client.post(`/me/messages/${id(draftId, 'messageId')}/send`);
   return { sent: true };
 }
 
@@ -791,13 +858,33 @@ export async function listSiteDrives(client: GraphClient, siteId: string) {
   return (await client.get(`/sites/${id(siteId, 'siteId')}/drives`, { $select: 'id,name,webUrl,driveType' })).data;
 }
 
-/** Content as bytes: text as UTF-8, or base64. Exactly one, at most 4 MB. */
-function contentOf(text: string | undefined, contentBase64: string | undefined): Buffer {
+/**
+ * Content as bytes and its content type: text as UTF-8, or a file as base64 (decodeAnyFile: strict base64, any type,
+ * the type of a known one read from its bytes). Exactly one, at most MAX_FILE_BYTES.
+ */
+function contentOf(text: string | undefined, contentBase64: string | undefined, contentType: string | undefined): { bytes: Buffer; contentType: string } {
   if ((text === undefined) === (contentBase64 === undefined)) throw new RefusedError('content_missing');
-  if (contentBase64 !== undefined && !/^[A-Za-z0-9+/\s]*={0,2}\s*$/.test(contentBase64)) throw new RefusedError('invalid_value');
-  const bytes = text !== undefined ? Buffer.from(text, 'utf8') : Buffer.from(contentBase64!, 'base64');
-  if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new RefusedError('content_too_large');
-  return bytes;
+  if (text !== undefined) {
+    const bytes = Buffer.from(text, 'utf8');
+    if (bytes.byteLength > MAX_FILE_BYTES) throw new RefusedError('content_too_large');
+    return { bytes, contentType: uploadType(contentType, true) };
+  }
+  const file = decodeAnyFile({ contentBase64: contentBase64!, contentType }, MAX_FILE_BYTES);
+  return { bytes: file.bytes, contentType: file.contentType };
+}
+
+/** Sends content to an item path: in one request up to 4 MB, else in an upload session. */
+async function sendContent(
+  client: GraphClient,
+  itemPath: string,
+  content: { bytes: Buffer; contentType: string },
+  conflictBehavior: 'fail' | 'replace',
+) {
+  if (content.bytes.byteLength <= MAX_UPLOAD_BYTES) {
+    return (await client.upload(`${itemPath}/content`, content.bytes, content.contentType, conflictBehavior === 'fail')).data;
+  }
+  const session = (await client.post(`${itemPath}/createUploadSession`, { item: { '@microsoft.graph.conflictBehavior': conflictBehavior } })).data;
+  return sendInPieces(client, session, content.bytes);
 }
 
 /** A file name for a path: no separators, no dot segments, no characters SharePoint refuses. */
@@ -814,14 +901,10 @@ export async function uploadFile(
   client: GraphClient,
   input: { name: string; driveId?: string; parentId?: string; text?: string; contentBase64?: string; contentType?: string },
 ) {
-  const bytes = contentOf(input.text, input.contentBase64);
+  const content = contentOf(input.text, input.contentBase64, input.contentType);
   const parent = input.parentId ? `items/${id(input.parentId, 'parentId')}` : 'root';
-  return (await client.upload(
-    `${driveBase(input.driveId)}/${parent}:/${fileName(input.name)}:/content`,
-    bytes,
-    uploadType(input.contentType, input.text !== undefined),
-    true,
-  )).data;
+  // `{path}:/{name}:` addresses the new item by its path; `/content` and `/createUploadSession` follow it.
+  return sendContent(client, `${driveBase(input.driveId)}/${parent}:/${fileName(input.name)}:`, content, 'fail');
 }
 
 /** New content for an existing file: the file gets a new version, and the earlier ones stay in its version history. */
@@ -829,12 +912,8 @@ export async function uploadFileVersion(
   client: GraphClient,
   input: { driveId?: string; itemId: string; text?: string; contentBase64?: string; contentType?: string },
 ) {
-  const bytes = contentOf(input.text, input.contentBase64);
-  return (await client.upload(
-    `${driveBase(input.driveId)}/items/${id(input.itemId, 'itemId')}/content`,
-    bytes,
-    uploadType(input.contentType, input.text !== undefined),
-  )).data;
+  const content = contentOf(input.text, input.contentBase64, input.contentType);
+  return sendContent(client, `${driveBase(input.driveId)}/items/${id(input.itemId, 'itemId')}`, content, 'replace');
 }
 
 function uploadType(contentType: string | undefined, text: boolean): string {

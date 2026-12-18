@@ -81,9 +81,9 @@ const mail = await gateway.callTool('search_mail', { query: 'tilbud', top: 10 })
 | Area | Read | Change |
 | --- | --- | --- |
 | Profile | `get_my_profile` | |
-| Mail | `search_mail`, `get_message`, `get_conversation`, `list_mail_folders`, `list_attachments`, `get_attachment_text`, `get_automatic_replies` | drafts: `create_draft`, `update_draft`, `create_reply_draft`, `create_forward_draft`, `delete_draft`; organising: `move_message`, `mark_message`, in batch `move_messages`, `mark_messages`; sending: `send_draft`, `send_mail`, `reply`, `forward`; `set_automatic_replies` |
+| Mail | `search_mail`, `get_message`, `get_conversation`, `list_mail_folders`, `list_attachments`, `get_attachment`, `get_attachment_text`, `get_automatic_replies` | drafts: `create_draft`, `update_draft`, `add_draft_attachment`, `create_reply_draft`, `create_forward_draft`, `delete_draft`; organising: `move_message`, `mark_message`, in batch `move_messages`, `mark_messages`; sending: `send_draft`, `send_mail`, `reply`, `forward`; `set_automatic_replies` |
 | Calendar | `list_calendars`, `list_events`, `get_event`, `get_schedule`, `find_meeting_times` | `create_event` (in batch `create_events`), `update_event`, `respond_to_event`, `cancel_event`, `delete_event` |
-| Files | `search_files`, `list_folder`, `get_file`, `read_file_text`, `search_sites`, `list_site_drives` | `upload_file`, `upload_file_version`, `create_folder`, `move_file` |
+| Files | `search_files`, `list_folder`, `get_file`, `get_file_content`, `read_file_text`, `search_sites`, `list_site_drives` | `upload_file`, `upload_file_version`, `create_folder`, `move_file` |
 | Spreadsheets | `read_spreadsheet`, `collect_spreadsheet_attachments`, `collect_spreadsheets_in_folder` | |
 
 `list_events` and `find_meeting_times` answer in a fixed form, given in the
@@ -105,6 +105,61 @@ ones stay in the version history). `read_file_text` and
 `get_attachment_text` read text files of at most 1 MB; a file's content is
 fetched at the short-lived download address Graph redirects to, which must
 be on `*.sharepoint.com`, without the access token.
+
+### Files: links out, files in
+
+`get_attachment` (a mail attachment) and `get_file_content` (a file in
+OneDrive or SharePoint) never put a file's bytes in their answer. They need
+the host's `fileLinks` hook, and are refused before any request without it
+(`FILE_LINKS_UNAVAILABLE`):
+
+```ts
+const gateway = createMicrosoft365Gateway({
+  accessToken,
+  policy: { access: 'delegated' },
+  // Called with { tool, ids, fileName, contentType, sizeBytes? }; answers { url, expiresAt }.
+  fileLinks: async file => links.create(file),
+});
+// When the link is opened:
+const opened = await gateway.openFile(file.tool, file.ids);
+if (opened.ok) respond(opened.body, opened.fileName, opened.contentType, opened.sizeBytes);
+```
+
+The tool reads the file's metadata, asks the host for a short-lived link and
+answers with `{ fileName, contentType, sizeBytes?, url, expiresAt }`. A JPEG
+or PNG of at most `MAX_INLINE_IMAGE_BYTES` (100 KB) is also given in the
+result's `shown`, for the host to show after `content`. `openFile` reads the
+metadata again and streams the file from Microsoft Graph as it arrives
+(an attachment's `$value`; a drive file at the address Graph redirects to on
+`*.sharepoint.com`, without the token): nothing is read ahead or kept. It
+opens only for a tool the instance offers, with the ids that tool gave its
+link, and stops a stream that would pass on the instance's token. Graph's ids
+are longer than a link's ids take (at most 8 values of 100 characters from
+`A-Z a-z 0-9 . _ : -`), so each id is written in that alphabet (any other
+character as `_` and two hex digits) and cut into pieces (`message0`,
+`message1`, `attachment0`, ...); treat them as opaque and give them back as
+they came. An attached message or event, a link to a cloud file and a folder
+are refused (`not_a_file`). A type a browser would run (HTML, SVG, script,
+XML) is given as `application/octet-stream`.
+
+A file goes in as base64 in `contentBase64`, with its name in `fileName`
+(`name` for `upload_file`) and its type in `contentType`: `upload_file`,
+`upload_file_version`, `send_mail` and `create_draft` (one file each) and
+`add_draft_attachment` (one more file on a draft). The catalog marks these
+tools with `file: { field, nameField?, typeField?, maxBytes, types }`, so a
+host can fill the fields itself, for example with a file it copies from
+another system. The base64 is checked strictly (standard alphabet, padded, no
+line breaks) and the size from its length before anything is decoded, at
+most 20 MB. Any kind of file is taken; a PDF, an image or XML gets the type
+read from its first bytes, another file the type given (or
+`application/octet-stream`). A file over 4 MB goes to a drive in an upload
+session; a file over 3 MB goes on a message in an upload session on the
+draft (`send_mail` writes a draft, puts the file on it and sends it; should
+the file not go on, the unsent draft is deleted again). The pieces go to the
+session's address on `*.sharepoint.com`, `outlook.office.com` or
+`outlook.office365.com`, without the token.
+
+### Spreadsheets
 
 Spreadsheets (.xlsx, .xlsm, .csv, .tsv) are read in memory and never kept:
 `read_spreadsheet` gives the sheets and a page of rows of one sheet or area,
@@ -131,7 +186,7 @@ besides `openid`, `profile`, `email` and `offline_access`):
 | Permission | Tools |
 | --- | --- |
 | `User.Read` | `get_my_profile` |
-| `Mail.ReadWrite` | the mail reads (`Mail.Read`, also `read_spreadsheet` on an attachment and `collect_spreadsheet_attachments`), drafts, `move_message`, `mark_message` |
+| `Mail.ReadWrite` | the mail reads (`Mail.Read`, also `get_attachment`, `read_spreadsheet` on an attachment and `collect_spreadsheet_attachments`), drafts and `add_draft_attachment`, `move_message`, `mark_message`, `send_mail` with a file over 3 MB |
 | `Mail.Send` | `send_draft`, `send_mail`, `reply`, `forward` |
 | `MailboxSettings.ReadWrite` | `get_automatic_replies`, `set_automatic_replies` |
 | `Calendars.ReadWrite` | the calendar reads (`Calendars.Read`) and changes |

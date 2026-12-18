@@ -10,7 +10,8 @@
  * permissions, and anything that changes members of sites, teams or groups.
  */
 import { MAX_BATCH_ITEMS } from './batch.js';
-import type { GatewayJsonObject, GatewayToolDefinition, GatewayUpstreamOperation } from './gateway.js';
+import type { GatewayFileField, GatewayJsonObject, GatewayToolDefinition, GatewayUpstreamOperation } from './gateway.js';
+import { ALL_FILE_TYPES, MAX_FILE_BASE64, MAX_FILE_BYTES } from './graph/files.js';
 import { batchInputSchema } from './graph/batches.js';
 import { eventListSchema, MAX_EVENT_PAGES, EVENTS_PAGE_SIZE, meetingTimesSchema, outputJsonSchema } from './graph/calendar.js';
 import { MAX_COLLECT_FILES, MAX_COLLECT_MESSAGES, MAX_COLLECT_ROWS } from './graph/spreadsheets.js';
@@ -99,11 +100,39 @@ const eventFields = {
   showAs: { type: 'string', enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere'] },
 } satisfies Record<string, GatewayJsonObject>;
 
+const MAX_FILE_MB = MAX_FILE_BYTES / 1024 / 1024;
+
 const content = {
   text: str('The content as text (UTF-8). Give text or contentBase64.'),
-  contentBase64: str('The content as base64, for a file that is not text. At most 4 MB.'),
-  contentType: str('The content type, e.g. "text/csv". Default text/plain for text, else application/octet-stream.'),
+  contentBase64: {
+    type: 'string',
+    maxLength: MAX_FILE_BASE64,
+    description: `The content as base64 (standard alphabet, padded, no line breaks), for a file that is not text: any kind of file, at most ${MAX_FILE_MB} MB.`,
+  },
+  contentType: str(
+    'The content type, e.g. "text/csv". Default text/plain for text. For a PDF or an image the type is read from the file itself; for other files it is this one, else application/octet-stream.',
+  ),
 } satisfies Record<string, GatewayJsonObject>;
+
+/** One file on a message: its name, its content as base64 and, if known, its content type. */
+const attachmentFields = {
+  fileName: str('The name the attached file gets, e.g. "Faktura 1042.pdf".'),
+  contentBase64: {
+    type: 'string',
+    maxLength: MAX_FILE_BASE64,
+    description: `A file to attach, as base64 (standard alphabet, padded, no line breaks): any kind of file, at most ${MAX_FILE_MB} MB.`,
+  },
+  contentType: str('The content type of the file. For a PDF or an image the type is read from the file itself; for other files it is this one, else application/octet-stream.'),
+} satisfies Record<string, GatewayJsonObject>;
+
+/** The mark of a tool that puts a file into Microsoft 365: any type, of which a host may fill the known ones. */
+const fileMark = (nameField?: string): GatewayFileField => ({
+  field: 'contentBase64',
+  ...(nameField ? { nameField } : {}),
+  typeField: 'contentType',
+  maxBytes: MAX_FILE_BYTES,
+  types: [...ALL_FILE_TYPES],
+});
 
 /** The fields every collecting tool takes: which sheet, the header row, the limits, and how to read CSV. */
 const collectFields = {
@@ -200,7 +229,7 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'list_attachments',
     title: "List a message's attachments",
-    description: 'The names, types and sizes of the attachments on a message, without their content.',
+    description: 'The names, types and sizes of the attachments on a message, without their content. get_attachment gives one as a file.',
     riskLevel: 'read',
     enabledByDefault: true,
     inputSchema: object({ messageId }, ['messageId']),
@@ -219,6 +248,17 @@ const singlePersonalTools: readonly PersonalTool[] = [
     permissions: ['Mail.Read'],
   },
   {
+    name: 'get_attachment',
+    title: 'Get an attachment as a file',
+    description:
+      'A mail attachment (a PDF invoice, a receipt, an image, any file) as a short-lived download link, never its content as text; a small JPEG or PNG is also shown as an image. Read when the link is opened, and not kept. For the text of a text file use get_attachment_text, for a spreadsheet read_spreadsheet.',
+    riskLevel: 'read',
+    enabledByDefault: true,
+    inputSchema: object({ messageId, attachmentId: str('The attachment id (from list_attachments).') }, ['messageId', 'attachmentId']),
+    upstream: [GET('/me/messages/{message}/attachments/{attachment}'), GET('/me/messages/{message}/attachments/{attachment}/$value')],
+    permissions: ['Mail.Read'],
+  },
+  {
     name: 'get_automatic_replies',
     title: 'See my automatic reply',
     description: 'Whether the automatic reply (out of office) is on, for which period, and its texts.',
@@ -232,12 +272,28 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'create_draft',
     title: 'Write a draft',
-    description: 'A new message saved in Drafts. Nothing is sent.',
+    description: `A new message saved in Drafts, with one file attached when contentBase64 is given (at most ${MAX_FILE_MB} MB; add more with add_draft_attachment). Nothing is sent.`,
     riskLevel: 'write',
     enabledByDefault: false,
-    inputSchema: object(draftFields),
-    upstream: [POST('/me/messages')],
+    inputSchema: object({ ...draftFields, ...attachmentFields }),
+    upstream: [POST('/me/messages'), POST('/me/messages/{message}/attachments/createUploadSession')],
     permissions: ['Mail.ReadWrite'],
+    file: fileMark('fileName'),
+  },
+  {
+    name: 'add_draft_attachment',
+    title: 'Attach a file to a draft',
+    description: `Attach a file to a draft (at most ${MAX_FILE_MB} MB), e.g. before send_draft. Refused for a message that is not a draft. Nothing is sent.`,
+    riskLevel: 'write',
+    enabledByDefault: false,
+    inputSchema: object({ messageId, ...attachmentFields }, ['messageId', 'contentBase64']),
+    upstream: [
+      GET('/me/messages/{message}'),
+      POST('/me/messages/{message}/attachments'),
+      POST('/me/messages/{message}/attachments/createUploadSession'),
+    ],
+    permissions: ['Mail.ReadWrite'],
+    file: fileMark('fileName'),
   },
   {
     name: 'update_draft',
@@ -329,12 +385,21 @@ const singlePersonalTools: readonly PersonalTool[] = [
   {
     name: 'send_mail',
     title: 'Send a message',
-    description: 'Send a new message from the person at once; it is saved in Sent Items. A sent message cannot be called back.',
+    description: `Send a new message from the person at once, with one file attached when contentBase64 is given (at most ${MAX_FILE_MB} MB); it is saved in Sent Items. A sent message cannot be called back.`,
     riskLevel: 'write',
     enabledByDefault: false,
-    inputSchema: object(draftFields, ['subject', 'body', 'to']),
-    upstream: [POST('/me/sendMail')],
-    permissions: ['Mail.Send'],
+    inputSchema: object({ ...draftFields, ...attachmentFields }, ['subject', 'body', 'to']),
+    // A file over 3 MB goes on a new draft in an upload session, and the draft is sent (deleted again, unsent, if the
+    // file could not be put on it).
+    upstream: [
+      POST('/me/sendMail'),
+      POST('/me/messages'),
+      POST('/me/messages/{message}/attachments/createUploadSession'),
+      POST('/me/messages/{message}/send'),
+      DELETE('/me/messages/{message}'),
+    ],
+    permissions: ['Mail.Send', 'Mail.ReadWrite'],
+    file: fileMark('fileName'),
   },
   {
     name: 'reply',
@@ -588,6 +653,22 @@ const singlePersonalTools: readonly PersonalTool[] = [
     permissions: ['Files.Read.All'],
   },
   {
+    name: 'get_file_content',
+    title: 'Get a file',
+    description:
+      'A file in OneDrive or SharePoint (a PDF, an image, any file) as a short-lived download link, never its content as text; a small JPEG or PNG is also shown as an image. Read when the link is opened, and not kept. For the text of a text file use read_file_text, for a spreadsheet read_spreadsheet.',
+    riskLevel: 'read',
+    enabledByDefault: true,
+    inputSchema: object({ driveId, itemId }, ['itemId']),
+    upstream: [
+      GET('/me/drive/items/{item}'),
+      GET('/me/drive/items/{item}/content'),
+      GET('/drives/{drive}/items/{item}'),
+      GET('/drives/{drive}/items/{item}/content'),
+    ],
+    permissions: ['Files.Read.All'],
+  },
+  {
     name: 'search_sites',
     title: 'Find a SharePoint site',
     description: 'SharePoint sites the person can open, by name.',
@@ -688,7 +769,7 @@ const singlePersonalTools: readonly PersonalTool[] = [
     name: 'upload_file',
     title: 'Upload a file',
     description:
-      "A new file in a folder (the person's own OneDrive when none is named), at most 4 MB. An existing file of the same name is not replaced.",
+      `A new file in a folder (the person's own OneDrive when none is named), at most ${MAX_FILE_MB} MB (over 4 MB in an upload session). An existing file of the same name is not replaced.`,
     riskLevel: 'write',
     enabledByDefault: false,
     inputSchema: object({ name: str('The file name, e.g. "Referat.txt".'), driveId, parentId: str('A folder id. Leave out for the top of the drive.'), ...content }, [
@@ -699,18 +780,29 @@ const singlePersonalTools: readonly PersonalTool[] = [
       PUT('/me/drive/items/{parent}:/{name}:/content'),
       PUT('/drives/{drive}/root:/{name}:/content'),
       PUT('/drives/{drive}/items/{parent}:/{name}:/content'),
+      POST('/me/drive/root:/{name}:/createUploadSession'),
+      POST('/me/drive/items/{parent}:/{name}:/createUploadSession'),
+      POST('/drives/{drive}/root:/{name}:/createUploadSession'),
+      POST('/drives/{drive}/items/{parent}:/{name}:/createUploadSession'),
     ],
     permissions: ['Files.ReadWrite.All'],
+    file: fileMark('name'),
   },
   {
     name: 'upload_file_version',
     title: 'Upload a new version of a file',
-    description: 'New content for an existing file, at most 4 MB. The earlier versions stay in the version history.',
+    description: `New content for an existing file, at most ${MAX_FILE_MB} MB (over 4 MB in an upload session). The earlier versions stay in the version history.`,
     riskLevel: 'write',
     enabledByDefault: false,
     inputSchema: object({ driveId, itemId, ...content }, ['itemId']),
-    upstream: [PUT('/me/drive/items/{item}/content'), PUT('/drives/{drive}/items/{item}/content')],
+    upstream: [
+      PUT('/me/drive/items/{item}/content'),
+      PUT('/drives/{drive}/items/{item}/content'),
+      POST('/me/drive/items/{item}/createUploadSession'),
+      POST('/drives/{drive}/items/{item}/createUploadSession'),
+    ],
     permissions: ['Files.ReadWrite.All'],
+    file: fileMark(),
   },
   {
     name: 'create_folder',

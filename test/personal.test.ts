@@ -84,6 +84,7 @@ function delegated(state: Mailbox = {}, policy: { enableWrites?: boolean; disabl
   const gateway = createMicrosoft365Gateway({
     accessToken: TOKEN,
     policy: { access: 'delegated', ...policy },
+    fileLinks: async () => ({ url: 'https://host.example.com/f/abc', expiresAt: '2026-12-18T12:00:00Z' }),
     fetchImpl: async (input, init) => {
       const req = new Request(input, init);
       requests.push(req);
@@ -105,9 +106,11 @@ const inputs: Record<string, GatewayJsonObject> = {
   get_conversation: { conversationId: 'c-1' },
   list_mail_folders: { parentFolderId: 'f-1' },
   list_attachments: { messageId: 'm-1' },
+  get_attachment: { messageId: 'm-1', attachmentId: 'a-1' },
   get_attachment_text: { messageId: 'm-1', attachmentId: 'a-1' },
   get_automatic_replies: {},
   create_draft: { subject: 'Hej', body: 'Tekst', to: ['a@example.com'] },
+  add_draft_attachment: { messageId: 'm-1', fileName: 'Faktura.pdf', contentBase64: Buffer.from('%PDF-1.7\n').toString('base64') },
   update_draft: { messageId: 'm-1', body: 'Ny tekst' },
   create_reply_draft: { messageId: 'm-1', comment: 'Tak', replyAll: true },
   create_forward_draft: { messageId: 'm-1', to: ['b@example.com'] },
@@ -133,6 +136,7 @@ const inputs: Record<string, GatewayJsonObject> = {
   list_folder: { driveId: 'd-1', itemId: 'i-1' },
   get_file: { itemId: 'i-1' },
   read_file_text: { driveId: 'd-1', itemId: 'i-1' },
+  get_file_content: { driveId: 'd-1', itemId: 'i-1' },
   search_sites: { query: 'salg' },
   list_site_drives: { siteId: 'example.sharepoint.com,1111,2222' },
   read_spreadsheet: { messageId: 'm-1', attachmentId: 'a-1' },
