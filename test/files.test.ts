@@ -299,7 +299,7 @@ describe('files on messages', () => {
     const { gateway, seen, route } = person();
     const result = await gateway.callTool('send_mail', { subject: 'Tegninger', body: 'Her', to: ['a@example.com'], fileName: 'big.pdf', contentBase64: b64(big) });
     expect(result.isError).toBeFalsy();
-    const graphRoutes = seen.filter(entry => entry.url.startsWith('https://graph.microsoft.com')).map(route);
+    const graphRoutes = seen.filter(entry => new URL(entry.url).origin === 'https://graph.microsoft.com').map(route);
     expect(graphRoutes).toEqual(['POST /me/messages', 'POST /me/messages/draft-1/attachments/createUploadSession', 'POST /me/messages/draft-1/send']);
     const pieces = seen.filter(entry => entry.url === MAIL_SESSION);
     expect(pieces).toHaveLength(Math.ceil(big.byteLength / UPLOAD_PIECE_BYTES));
@@ -345,7 +345,7 @@ describe('files in drives', () => {
     const result = await gateway.callTool('upload_file', { name: 'Stor.docx', parentId: 'p-1', contentBase64: b64(big) } as GatewayJsonObject);
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual({ id: 'new-item', name: 'big.pdf' });
-    const session = seen.find(entry => entry.url.startsWith('https://graph.microsoft.com'))!;
+    const session = seen.find(entry => new URL(entry.url).origin === 'https://graph.microsoft.com')!;
     expect(route(session)).toBe('POST /me/drive/items/p-1:/Stor.docx:/createUploadSession');
     expect(JSON.parse(session.body.toString('utf8'))).toEqual({ item: { '@microsoft.graph.conflictBehavior': 'fail' } });
     const pieces = seen.filter(entry => entry.url === DRIVE_SESSION);
