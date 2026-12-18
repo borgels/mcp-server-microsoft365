@@ -47,7 +47,7 @@ interface Seen {
 
 function graph(state: State = {}) {
   const seen: Seen[] = [];
-  const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const fetchImpl: typeof fetch = async (input, init) => {
     const req = new Request(input, init);
     const body = Buffer.from(await req.arrayBuffer());
     seen.push({ method: req.method, url: req.url, authorization: req.headers.get('authorization'), contentRange: req.headers.get('content-range'), body });
