@@ -255,16 +255,7 @@ export class GraphClient {
    * WITHOUT the access token, up to `maxBytes`. Any other address is refused before a request is made.
    */
   async downloadPreauthenticated(location: string, maxBytes: number): Promise<Buffer> {
-    let parsed: URL;
-    try {
-      parsed = new URL(location);
-    } catch {
-      throw new Error('The download address is not a URL.');
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (parsed.protocol !== 'https:' || parsed.port !== '' || parsed.username !== '' || parsed.password !== '' || !host.endsWith('.sharepoint.com')) {
-      throw new Error('Refusing a download address outside SharePoint.');
-    }
+    const parsed = preauthenticatedUrl(location, isSharePointHost);
     const response = await this.fetchImpl(parsed.toString(), {
       method: 'GET',
       redirect: 'manual',
@@ -278,6 +269,68 @@ export class GraphClient {
     const { bytes, exceeded } = await readBytesUpTo(response, maxBytes);
     if (exceeded) throw new DownloadTooLargeError();
     return bytes;
+  }
+
+  /**
+   * Opens a Graph GET that answers with a file's bytes (a mail attachment's `$value`) as a stream. The timeout covers
+   * the answer's headers only, so a large file can stream for as long as it takes. Nothing is read or kept here.
+   */
+  async openStream(path: string): Promise<OpenedStream> {
+    const url = this.url(path);
+    const response = await this.fetchHeaders(url, { Authorization: `Bearer ${await this.accessToken()}` });
+    assertNotRedirect(response, 'GET', url);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new GraphHttpError({ status: response.status, method: 'GET', url, requestId: requestIdFrom(response.headers) });
+    }
+    return streamOf(response);
+  }
+
+  /**
+   * Opens a pre-authenticated download address from SharePoint or OneDrive as a stream, WITHOUT the access token
+   * (the same addresses as downloadPreauthenticated). The timeout covers the answer's headers only.
+   */
+  async openPreauthenticated(location: string): Promise<OpenedStream> {
+    const parsed = preauthenticatedUrl(location, isSharePointHost);
+    const response = await this.fetchHeaders(parsed.toString(), {});
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new GraphHttpError({ status: response.status, method: 'GET', url: `${parsed.origin}/`, requestId: requestIdFrom(response.headers) });
+    }
+    return streamOf(response);
+  }
+
+  /**
+   * Sends one piece of a file to an upload session's address (OneDrive and SharePoint: a host under sharepoint.com;
+   * Outlook: outlook.office.com or outlook.office365.com), WITHOUT the access token: the address carries its own.
+   * Any other address is refused before a request is made. Never retried. Errors name the host only, never the address.
+   */
+  async putUploadSessionPiece(location: string, bytes: Uint8Array, start: number, total: number): Promise<GraphResponse<unknown>> {
+    const parsed = preauthenticatedUrl(location, host => isSharePointHost(host) || OUTLOOK_UPLOAD_HOSTS.has(host));
+    const end = start + bytes.byteLength - 1;
+    const response = await this.fetchImpl(parsed.toString(), {
+      method: 'PUT',
+      headers: { 'Content-Range': `bytes ${start}-${end}/${total}`, 'Content-Type': 'application/octet-stream' },
+      body: bytes,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new GraphHttpError({ status: response.status, method: 'PUT', url: `${parsed.origin}/`, requestId: requestIdFrom(response.headers) });
+    }
+    return { data: await readResponseBody(response), status: response.status };
+  }
+
+  /** A GET whose timeout ends when the answer's headers have come. Redirects are never followed. */
+  private async fetchHeaders(url: string, headers: Record<string, string>): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      return await this.fetchImpl(url, { method: 'GET', headers, redirect: 'manual', signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** URL for a `directoryObjects/{id}` reference, used by `$ref` membership calls. */
@@ -517,6 +570,46 @@ async function readErrorBody(response: Response): Promise<unknown> {
 async function readTextUpTo(response: Response, limit: number): Promise<{ text: string; exceeded: boolean }> {
   const { bytes, exceeded } = await readBytesUpTo(response, limit);
   return { text: bytes.toString('utf8'), exceeded };
+}
+
+/** A file opened as a stream: its bytes as they arrive, and the content type and length the answer gives. */
+export interface OpenedStream {
+  body: ReadableStream<Uint8Array>;
+  contentType?: string;
+  sizeBytes?: number;
+}
+
+function streamOf(response: Response): OpenedStream {
+  const contentType = response.headers.get('content-type')?.trim();
+  const length = response.headers.get('content-length');
+  const size = length !== null && /^\d{1,15}$/.test(length) ? Number(length) : undefined;
+  return {
+    body: response.body ?? new ReadableStream<Uint8Array>({ start: controller => controller.close() }),
+    ...(contentType ? { contentType } : {}),
+    ...(size === undefined ? {} : { sizeBytes: size }),
+  };
+}
+
+/** The hosts Outlook gives as an attachment upload session's address. */
+const OUTLOOK_UPLOAD_HOSTS: ReadonlySet<string> = new Set(['outlook.office.com', 'outlook.office365.com']);
+
+function isSharePointHost(host: string): boolean {
+  return host.endsWith('.sharepoint.com');
+}
+
+/** A pre-authenticated address: https on the default port, no user info, and a host `allowed` takes. */
+function preauthenticatedUrl(location: string, allowed: (host: string) => boolean): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(location);
+  } catch {
+    throw new Error('The address is not a URL.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== 'https:' || parsed.port !== '' || parsed.username !== '' || parsed.password !== '' || !allowed(host)) {
+    throw new Error('Refusing an address outside SharePoint and Outlook.');
+  }
+  return parsed;
 }
 
 /** A download that was larger than its limit: nothing of it is kept. */

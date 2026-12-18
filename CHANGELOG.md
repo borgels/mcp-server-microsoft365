@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.11.0
+
+- Files out as links, never as bytes in an answer (`src/attachments.ts`, shared
+  with the other servers):
+  - `get_attachment` (read, `Mail.Read`): a mail attachment (a PDF invoice, a
+    receipt, any file) as a short-lived link from the host's new `fileLinks`
+    hook; a JPEG or PNG of at most 100 KB is also given as an image in the
+    result's `shown`.
+  - `get_file_content` (read, `Files.Read.All`): the same for a file in
+    OneDrive or SharePoint.
+  - `openFile(tool, ids)` on the gateway streams the file when the link is
+    opened: an attachment's `$value`, or a drive file at the address Graph
+    redirects to, without the token. Nothing is kept. Without `fileLinks`
+    both tools are refused (`FILE_LINKS_UNAVAILABLE`) before any request.
+- Files in, checked the same way as in the other servers (`decodeFileInput`):
+  strict base64, the size from its length before decoding, at most 20 MB, and
+  the type of a PDF, an image or XML read from its first bytes. Any kind of
+  file is still taken.
+  - `send_mail` and `create_draft` take one file (`fileName`, `contentBase64`,
+    `contentType`); up to 3 MB in the request, larger in an upload session on
+    the draft. `send_mail` with a large file writes a draft, puts the file on
+    it and sends it; it now also needs `Mail.ReadWrite` (already in
+    `MICROSOFT365_DELEGATED_PERMISSIONS`).
+  - `add_draft_attachment` (write, `Mail.ReadWrite`): one more file on a draft.
+  - `upload_file` and `upload_file_version` take files up to 20 MB (was 4 MB):
+    over 4 MB in an upload session. Base64 with line breaks or white space is
+    now refused.
+  - The catalog marks every tool that puts a file in with `file: { field,
+    nameField?, typeField?, maxBytes, types }`; `contentBase64` has a
+    `maxLength`, and a text longer than a field's `maxLength` is refused in
+    host mode (`out_of_range`).
+- New refusals: `not_a_file`, `not_linkable`.
+
 ## 0.10.0
 
 - A fixed answer form (MCP `outputSchema`) for two calendar reads, carried in

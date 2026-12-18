@@ -51,7 +51,7 @@ Uses `list_group_members` and `list_user_devices`.
 | Groups | Read groups and members; add and remove members, also many at once |
 | Sign-in help *(extra opt-in)* | Password reset, Temporary Access Pass, just-in-time activation of an eligible role (delegated) |
 | Intune | Devices, configuration and compliance policies (read) |
-| Mail, calendar, files *(embedded, delegated)* | The person's own mail, drafts, calendar, OneDrive and SharePoint files and spreadsheets |
+| Mail, calendar, files *(embedded, delegated)* | The person's own mail, drafts, calendar, OneDrive and SharePoint files and spreadsheets; attachments and files out as links, and files on mail and in drives |
 
 Never: giving administrator roles, or changing a user who has one. Every tool and the provisioning workflow are in [docs/tools.md](docs/tools.md).
 
