@@ -921,6 +921,17 @@ function hostError(error: unknown, accessToken: string): GatewayToolResult {
   return errorResult('The Microsoft 365 call could not be completed.');
 }
 
+/**
+ * openFile's error in the standalone gateway: fixed texts only, never Graph's text, a path or an id. Our own refusals
+ * keep their fixed text; a Graph failure gives its HTTP status.
+ */
+function openFileError(error: unknown): GatewayToolResult {
+  if (error instanceof RefusedError) return errorResult(personal.REFUSAL_TEXT[error.code]);
+  if (error instanceof FileRefusedError) return errorResult(error.message);
+  if (error instanceof GraphHttpError) return errorResult(`Microsoft Graph request failed with HTTP ${error.status}`);
+  return errorResult('The file could not be opened.');
+}
+
 /** The text when the details of a file to link hold the instance's token. */
 const FILE_LINK_TOKEN_REFUSED = 'The file cannot be linked: its details match the access of this instance.';
 
@@ -1145,7 +1156,7 @@ function createEnvGateway(options: Microsoft365GatewayOptions, fixedProtection?:
         const opened = await openFileOrThrow(toolName, checked);
         return { ok: true, ...opened };
       } catch (error) {
-        return { ok: false, result: errorResult(error instanceof Error ? error.message : 'The file could not be opened.') };
+        return { ok: false, result: openFileError(error) };
       }
     },
     async callTool(toolName: string, input: GatewayJsonObject = {}): Promise<GatewayToolResult> {

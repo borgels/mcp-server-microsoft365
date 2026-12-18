@@ -35,6 +35,12 @@ interface State {
   message?: Record<string, unknown>;
   /** The status the upload session's address answers a piece with. */
   pieceStatus?: number;
+  /** Where a drive item's content redirects, instead of SharePoint. */
+  download?: string;
+  /** The upload session's address Graph gives, instead of its own. */
+  sessionUrl?: string;
+  /** Every Graph request fails with this status. */
+  graphStatus?: number;
 }
 
 interface Seen {
@@ -62,6 +68,8 @@ function graph(state: State = {}) {
       if (end! + 1 < total!) return Response.json({ nextExpectedRanges: [`${end! + 1}-`] }, { status: 202 });
       return url.origin === 'https://outlook.office.com' ? new Response(null, { status: 201 }) : Response.json({ id: 'new-item', name: 'big.pdf' }, { status: 201 });
     }
+    if (url.origin !== 'https://graph.microsoft.com') return new Response('elsewhere', { status: 200 });
+    if (state.graphStatus) return Response.json({ error: { code: 'ErrorItemNotFound', message: 'Not found: the path and ids' } }, { status: state.graphStatus });
     const path = decodeURIComponent(url.pathname.replace(/^\/v1\.0/, ''));
     if (req.method === 'GET' && path.endsWith('/$value')) {
       const bytes = state.attachmentBytes ?? PDF;
@@ -70,13 +78,13 @@ function graph(state: State = {}) {
     if (req.method === 'GET' && /\/attachments\/[^/]+$/.test(path)) {
       return Response.json({ '@odata.type': '#microsoft.graph.fileAttachment', id: 'a', name: 'Faktura 1042.pdf', contentType: 'application/pdf', size: 1200, ...state.attachment });
     }
-    if (req.method === 'GET' && path.endsWith('/content')) return new Response(null, { status: 302, headers: { location: DOWNLOAD } });
+    if (req.method === 'GET' && path.endsWith('/content')) return new Response(null, { status: 302, headers: { location: state.download ?? DOWNLOAD } });
     if (req.method === 'GET' && /\/items\/[^/]+$/.test(path)) {
       return Response.json({ id: 'i', name: 'Kontrakt.pdf', size: PDF.byteLength, file: { mimeType: 'application/pdf' }, ...state.item });
     }
     if (req.method === 'GET' && /^\/me\/messages\/[^/]+$/.test(path)) return Response.json({ id: 'm', isDraft: true, ...state.message });
     if (req.method === 'POST' && path.endsWith('/createUploadSession')) {
-      return Response.json({ uploadUrl: path.startsWith('/me/messages') ? MAIL_SESSION : DRIVE_SESSION });
+      return Response.json({ uploadUrl: state.sessionUrl ?? (path.startsWith('/me/messages') ? MAIL_SESSION : DRIVE_SESSION) });
     }
     if (req.method === 'POST' && /\/(send|sendMail)$/.test(path)) return new Response(null, { status: 202 });
     if (req.method === 'DELETE') return new Response(null, { status: 204 });
@@ -268,6 +276,22 @@ describe('get_file_content', () => {
     expect(download.authorization).toBeNull();
   });
 
+  it('gives the length of the download itself, not the size Graph gives', async () => {
+    const { gateway, asked } = person({ item: { size: 999_999 } });
+    await gateway.callTool('get_file_content', { itemId: '01ABC' });
+    const opened = await gateway.openFile('get_file_content', asked[0]!.ids);
+    if (!opened.ok) throw new Error(JSON.stringify(opened.result));
+    expect(opened.sizeBytes).toBe(PDF.byteLength);
+  });
+
+  it('opens nothing at an address outside SharePoint', async () => {
+    const { gateway, asked, seen } = person({ download: 'https://attacker.example.com/file' });
+    await gateway.callTool('get_file_content', { itemId: '01ABC' });
+    const opened = await gateway.openFile('get_file_content', asked[0]!.ids);
+    expect(opened.ok).toBe(false);
+    expect(seen.some(entry => new URL(entry.url).hostname === 'attacker.example.com')).toBe(false);
+  });
+
   it('refuses a folder', async () => {
     const { gateway, asked } = person({ item: { file: undefined, folder: { childCount: 2 } } });
     expect((await gateway.callTool('get_file_content', { itemId: '01ABC' })).content[0]!.text).toBe(REFUSAL_TEXT.not_a_file);
@@ -353,11 +377,37 @@ describe('files in drives', () => {
     expect(Buffer.concat(pieces.map(piece => piece.body)).equals(big)).toBe(true);
   });
 
+  it('sends no piece to an upload address outside SharePoint and Outlook', async () => {
+    const big = Buffer.concat([DOCX, Buffer.alloc(4 * 1024 * 1024 + 10)]);
+    for (const sessionUrl of ['https://attacker.example.com/upload', 'http://example-my.sharepoint.com/upload', 'https://outlook.office.com.attacker.example.com/x']) {
+      const { gateway, seen } = person({ sessionUrl });
+      const result = await gateway.callTool('upload_file', { name: 'Stor.docx', contentBase64: b64(big) });
+      expect(result.isError, sessionUrl).toBe(true);
+      expect(seen.filter(entry => entry.method === 'PUT'), sessionUrl).toHaveLength(0);
+    }
+  });
+
   it('uploads a small PDF with its type read from the file', async () => {
     const { gateway, seen } = person();
     await gateway.callTool('upload_file_version', { itemId: 'i-1', contentBase64: b64(PDF), contentType: 'application/octet-stream' });
     expect(seen).toHaveLength(1);
     expect(seen[0]!.method).toBe('PUT');
     expect(seen[0]!.body.equals(PDF)).toBe(true);
+  });
+});
+
+describe('the standalone gateway', () => {
+  it("opens a file, and gives no Graph text, path or id in openFile's error", async () => {
+    const { fetchImpl } = graph({ graphStatus: 404 });
+    const gateway = createMicrosoft365Gateway({ accessToken: TOKEN, fetchImpl, fileLinks: async () => LINK });
+    const opened = await gateway.openFile('get_attachment', packFileIds({ message: MESSAGE_ID, attachment: ATTACHMENT_ID })!);
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    const text = JSON.stringify(opened.result);
+    expect(opened.result.content[0]!.text).toBe('Microsoft Graph request failed with HTTP 404');
+    for (const leak of ['path and ids', 'ErrorItemNotFound', MESSAGE_ID.slice(0, 20), '/me/messages']) expect(text).not.toContain(leak);
+    const good = createMicrosoft365Gateway({ accessToken: TOKEN, fetchImpl: graph().fetchImpl, fileLinks: async () => LINK });
+    const file = await good.openFile('get_attachment', packFileIds({ message: 'm-1', attachment: 'a-1' })!);
+    expect(file.ok).toBe(true);
   });
 });

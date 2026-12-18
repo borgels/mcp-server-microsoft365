@@ -176,8 +176,13 @@ export function driveFileIds(ids: Record<string, string>): { driveId?: string; i
 export async function openDriveFile(client: GraphClient, input: { driveId?: string; itemId: string }): Promise<OpenedFile> {
   const { path, ...metadata } = await driveItemMetadata(client, input.driveId, input.itemId);
   const stream = await openContent(client, path);
-  const sizeBytes = metadata.sizeBytes ?? stream.sizeBytes;
-  return { body: stream.body, fileName: metadata.fileName, contentType: metadata.contentType, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
+  // The length of the download itself: SharePoint can write fields into an Office file, so Graph's size may differ.
+  return {
+    body: stream.body,
+    fileName: metadata.fileName,
+    contentType: metadata.contentType,
+    ...(stream.sizeBytes === undefined ? {} : { sizeBytes: stream.sizeBytes }),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------- upload sessions
